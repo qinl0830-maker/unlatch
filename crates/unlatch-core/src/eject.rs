@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Ioctl::{
 };
 
 use crate::error::{Result, UnlatchError};
-use crate::model::{DriveKind, EjectReport, LockEntry};
+use crate::model::{DriveKind, EjectReport, LockEntry, VolumeInfo};
 use crate::path::{DosDeviceMap, list_logical_drive_letters, normalize_drive_shorthand};
 use crate::privilege::{SafeHandle, from_wide_null_terminated, to_wide_null};
 use crate::scanner::{ScanOptions, scan_target};
@@ -66,8 +66,19 @@ pub fn safe_eject_volume(drive_input: &str, opts: &EjectOptions) -> Result<Eject
     }
 
     // PnP ejects the whole device: every partition on the disk and, for multi-slot card
-    // readers, every slot. Locks on any of them veto the eject, so scan them all.
+    // readers, every slot. Validate protection on EVERY affected volume BEFORE scanning or
+    // unlocking anything so a protected sibling slot is never disrupted.
     let affected = affected_volumes(&drive_colon, vol.drive_kind, vol.physical_drive_number);
+    let mut affected_infos = Vec::with_capacity(affected.len());
+    for d in &affected {
+        if d.eq_ignore_ascii_case(&drive_colon) {
+            affected_infos.push(vol.clone());
+        } else if let Some(other_vol) = inspect_volume(d, &dos_map) {
+            affected_infos.push(other_vol);
+        }
+    }
+    validate_affected_volumes_ejectable(&drive_colon, &affected_infos)?;
+
     let also = affected
         .iter()
         .filter(|d| **d != drive_colon)
@@ -79,7 +90,9 @@ pub fn safe_eject_volume(drive_input: &str, opts: &EjectOptions) -> Result<Eject
         format!(" This also removes {}.", also.join(", "))
     };
 
-    let initial_locks = scan_volumes(&affected)?;
+    let initial_scan = scan_volumes(&affected)?;
+    let initial_locks = initial_scan.locks;
+    let mut scan_errors = initial_scan.errors;
     let mut unlock_actions = Vec::new();
     let mut remaining_locks = initial_locks.clone();
 
@@ -94,12 +107,15 @@ pub fn safe_eject_volume(drive_input: &str, opts: &EjectOptions) -> Result<Eject
             delete_after_unlock: false,
             delete_on_reboot: false,
             filter_pids: Vec::new(),
+            confirmed_locks: None,
         };
         for drive in &affected {
             let ureport = unlock_target(&format!("{drive}\\"), &uopts)?;
             unlock_actions.extend(ureport.actions);
         }
-        remaining_locks = scan_volumes(&affected)?;
+        let post_scan = scan_volumes(&affected)?;
+        remaining_locks = post_scan.locks;
+        scan_errors = post_scan.errors;
     }
 
     if !remaining_locks.is_empty() {
@@ -112,12 +128,26 @@ pub fn safe_eject_volume(drive_input: &str, opts: &EjectOptions) -> Result<Eject
             remaining_locks,
             ejected: false,
             dry_run: opts.dry_run,
+            scan_incomplete: !scan_errors.is_empty(),
             veto_type: None,
             veto_name: None,
             message: format!(
                 "The device still has open locks. Close locking apps or retry with unlock flags.{also_note}"
             ),
         });
+    }
+
+    if !scan_errors.is_empty() {
+        return Ok(build_incomplete_scan_report(
+            drive_colon,
+            vol.drive_kind,
+            affected,
+            initial_locks,
+            unlock_actions,
+            opts.dry_run,
+            &scan_errors,
+            &also_note,
+        ));
     }
 
     if opts.dry_run {
@@ -130,6 +160,7 @@ pub fn safe_eject_volume(drive_input: &str, opts: &EjectOptions) -> Result<Eject
             remaining_locks,
             ejected: false,
             dry_run: true,
+            scan_incomplete: false,
             veto_type: None,
             veto_name: None,
             message: format!(
@@ -152,6 +183,7 @@ pub fn safe_eject_volume(drive_input: &str, opts: &EjectOptions) -> Result<Eject
             remaining_locks: remaining_locks.clone(),
             ejected,
             dry_run: false,
+            scan_incomplete: false,
             veto_type,
             veto_name,
             message,
@@ -260,12 +292,76 @@ fn affected_volumes(drive: &str, kind: DriveKind, disk: Option<u32>) -> Vec<Stri
     out
 }
 
-fn scan_volumes(drives: &[String]) -> Result<Vec<LockEntry>> {
+struct VolumeScanOutcome {
+    locks: Vec<LockEntry>,
+    errors: Vec<String>,
+}
+
+fn scan_volumes(drives: &[String]) -> Result<VolumeScanOutcome> {
     let mut locks = Vec::new();
+    let mut errors = Vec::new();
     for drive in drives {
-        locks.extend(scan_target(&format!("{drive}\\"), ScanOptions::default())?.locks);
+        let report = scan_target(&format!("{drive}\\"), ScanOptions::default())?;
+        if let Some(err) = report.diagnostics.nt_scan_error {
+            errors.push(format!("{drive}: {err}"));
+        }
+        locks.extend(report.locks);
     }
-    Ok(locks)
+    Ok(VolumeScanOutcome { locks, errors })
+}
+
+/// Validates that EVERY volume affected by ejecting `requested_drive` is allowed to be ejected.
+/// Called before any unlock action so a protected sibling partition or card-reader slot is never
+/// disturbed.
+pub(crate) fn validate_affected_volumes_ejectable(
+    requested_drive: &str,
+    affected_infos: &[VolumeInfo],
+) -> Result<()> {
+    for vol in affected_infos {
+        if let Some(reason) = &vol.eject_block_reason {
+            return Err(UnlatchError::Blocked(format!(
+                "Refused to eject {requested_drive}: affected volume {} cannot be ejected ({reason}).",
+                vol.drive_letter
+            )));
+        }
+        if !vol.ejectable {
+            return Err(UnlatchError::Blocked(format!(
+                "Refused to eject {requested_drive}: affected volume {} ({}) is classified as {:?} and is not ejectable.",
+                vol.drive_letter, vol.bus_type, vol.drive_kind
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_incomplete_scan_report(
+    drive: String,
+    drive_kind: DriveKind,
+    affected_volumes: Vec<String>,
+    initial_locks: Vec<LockEntry>,
+    unlock_actions: Vec<crate::model::UnlockActionOutcome>,
+    dry_run: bool,
+    scan_errors: &[String],
+    also_note: &str,
+) -> EjectReport {
+    EjectReport {
+        drive,
+        drive_kind,
+        affected_volumes,
+        initial_locks,
+        unlock_actions,
+        remaining_locks: Vec::new(),
+        ejected: false,
+        dry_run,
+        scan_incomplete: true,
+        veto_type: None,
+        veto_name: None,
+        message: format!(
+            "Uncertain: lock scan failed ({}); refusing to report ready or eject.{also_note}",
+            scan_errors.join("; ")
+        ),
+    }
 }
 
 /// Dismounts a virtual-disk volume and detaches its VHD/VHDX/ISO. The volume handle stays
@@ -434,5 +530,64 @@ fn format_veto_type(v: PNP_VETO_TYPE) -> &'static str {
         12 => "PNP_VetoLegacyDriver",
         13 => "PNP_VetoInsufficientRights",
         _ => "PNP_VetoOther",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_volume(drive: &str, ejectable: bool, block_reason: Option<&str>) -> VolumeInfo {
+        VolumeInfo {
+            drive_letter: drive.into(),
+            root_path: format!("{drive}\\"),
+            label: None,
+            filesystem: Some("NTFS".into()),
+            nt_device_path: None,
+            physical_drive_number: Some(1),
+            bus_type: "USB".into(),
+            drive_kind: DriveKind::UsbRemovable,
+            removable_media: true,
+            vendor: None,
+            product: None,
+            total_bytes: None,
+            free_bytes: None,
+            usb_speed: None,
+            ejectable,
+            eject_block_reason: block_reason.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn validate_affected_volumes_blocks_if_sibling_slot_is_protected() {
+        let vols = vec![
+            sample_volume("E:", true, None),
+            sample_volume("F:", false, Some("Holds an active Windows page file (F:).")),
+        ];
+        let err = validate_affected_volumes_ejectable("E:", &vols)
+            .expect_err("eject must refuse when any sibling slot is protected");
+        assert!(matches!(err, UnlatchError::Blocked(_)));
+        assert!(err.to_string().contains("F:"));
+    }
+
+    #[test]
+    fn incomplete_scan_report_marks_uncertain_not_ready() {
+        let rep = build_incomplete_scan_report(
+            "E:".into(),
+            DriveKind::UsbRemovable,
+            vec!["E:".into()],
+            Vec::new(),
+            Vec::new(),
+            true,
+            &["E:: SystemExtendedHandleInformation failed".into()],
+            "",
+        );
+        assert!(rep.scan_incomplete);
+        assert!(!rep.ejected);
+        assert!(
+            !rep.message.to_ascii_lowercase().contains("ready to eject"),
+            "incomplete scan must never claim ready to eject: {}",
+            rep.message
+        );
     }
 }

@@ -2,9 +2,10 @@ use std::fs;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use unlatch_core::error::UnlatchError;
 use unlatch_core::identity::{process_start_time, sensitive_process_reason};
 use unlatch_core::model::LockKind;
-use unlatch_core::safety::plan_deletion;
+use unlatch_core::safety::{plan_deletion, query_file_object_id};
 use unlatch_core::scanner::{ScanOptions, scan_target};
 use unlatch_core::unlock::{UnlockOptions, unlock_target};
 use unlatch_core::unlock::{close_remote_handle, terminate_pid};
@@ -93,8 +94,11 @@ fn scans_file_and_parent_dir_and_releases_handle_without_killing_process() {
     );
     assert!(refused.is_err(), "expected Tier 2 without risk ack to fail");
 
-    // 5. Tier 2 WITH explicit risk ack: close ONLY the file handle, delete the file,
-    //    and verify the child PowerShell process is STILL ALIVE!
+    // 5. Tier 2 WITH explicit risk ack:
+    //    - When kernel object addresses are visible (Administrator), closes ONLY the file handle,
+    //      deletes the file, and leaves the child PowerShell process alive.
+    //    - When Windows hides kernel object addresses (Standard User on Win11), fails closed:
+    //      refuses handle close, skips deletion, and leaves both file and child untouched.
     let report = unlock_target(
         &locked_file.to_string_lossy(),
         &UnlockOptions {
@@ -107,21 +111,41 @@ fn scans_file_and_parent_dir_and_releases_handle_without_killing_process() {
     )
     .expect("unlock failed");
 
-    assert_eq!(
-        report.remaining_lock_count, 0,
-        "expected 0 locks after handle close"
-    );
-    assert!(
-        report.deleted_immediately,
-        "expected file deleted after handle close"
-    );
-    assert!(!locked_file.exists(), "locked file should no longer exist");
+    if file_hit.kernel_object.is_some() {
+        assert!(file_hit.can_attempt_handle_close);
+        assert_eq!(
+            report.remaining_lock_count, 0,
+            "expected 0 locks after handle close"
+        );
+        assert!(
+            report.deleted_immediately,
+            "expected file deleted after handle close"
+        );
+        assert!(!locked_file.exists(), "locked file should no longer exist");
+    } else {
+        assert!(
+            !file_hit.can_attempt_handle_close,
+            "hidden kernel object must not be marked closable"
+        );
+        assert!(
+            !report.deleted_immediately,
+            "file must not be deleted when handle close fails closed"
+        );
+        assert!(
+            report.remaining_lock_count >= 1,
+            "lock must still remain when handle close refused"
+        );
+        assert!(
+            locked_file.exists(),
+            "locked file must stay intact when unlock refused"
+        );
+    }
 
     // Verify child process was NOT killed by Tier 2 handle closing!
     std::thread::sleep(Duration::from_millis(100));
     assert!(
         child.try_wait().unwrap().is_none(),
-        "child process should still be alive after individual handle release"
+        "child process should still be alive after Tier 2"
     );
 
     // Clean up child and temp dir.
@@ -180,6 +204,15 @@ fn deleting_a_junction_removes_only_the_link() {
         report.deleted_immediately,
         "warnings: {:?}",
         report.warnings
+    );
+    assert!(
+        report.deleted_was_link,
+        "junction deletion must report deleted_was_link = true"
+    );
+    assert_eq!(
+        report.deletion_target.as_deref(),
+        Some(link.to_string_lossy().as_ref()),
+        "deletion_target must name the junction itself, not its target"
     );
     assert!(
         fs::symlink_metadata(&link).is_err(),
@@ -305,6 +338,20 @@ fn handle_close_refuses_when_identity_does_not_match() {
         );
     }
 
+    // Missing or zero kernel object must ALWAYS refuse (even when elevated).
+    let mut missing_obj = lock.clone();
+    missing_obj.kernel_object = None;
+    assert!(
+        close_remote_handle(&missing_obj).is_err(),
+        "missing kernel object must fail closed"
+    );
+    let mut zero_obj = lock.clone();
+    zero_obj.kernel_object = Some(0);
+    assert!(
+        close_remote_handle(&zero_obj).is_err(),
+        "zero kernel object must fail closed"
+    );
+
     if let Some(obj) = lock.kernel_object {
         let mut wrong_object = lock.clone();
         wrong_object.kernel_object = Some(obj ^ 0x10);
@@ -326,13 +373,23 @@ fn handle_close_refuses_when_identity_does_not_match() {
         "refused closes must leave the lock intact"
     );
 
-    close_remote_handle(&lock).expect("verified close should succeed");
-    std::thread::sleep(Duration::from_millis(100));
-    fs::remove_file(&file).expect("file should be deletable after the handle is closed");
-    assert!(
-        child.try_wait().unwrap().is_none(),
-        "owner process must survive"
-    );
+    if lock.kernel_object.is_some() {
+        close_remote_handle(&lock).expect("verified close should succeed when elevated");
+        std::thread::sleep(Duration::from_millis(100));
+        fs::remove_file(&file).expect("file should be deletable after the handle is closed");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "owner process must survive"
+        );
+    } else {
+        let err = close_remote_handle(&lock)
+            .expect_err("close must fail closed when kernel object address is hidden");
+        assert!(matches!(err, UnlatchError::Blocked(_)));
+        assert!(
+            fs::remove_file(&file).is_err(),
+            "file must stay locked after fail-closed refusal"
+        );
+    }
 
     let _ = child.kill();
     let _ = child.wait();
@@ -439,4 +496,209 @@ fn scan_records_process_start_time() {
     let _ = child.kill();
     let _ = child.wait();
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression test for audit Finding #1 (P0):
+/// Deleting `\\?\...\example.` must remove ONLY `example.`, leaving sibling `example` intact,
+/// while a non-verbatim `...\example.` path must be refused.
+#[test]
+fn verbatim_trailing_dot_deletes_exact_file_not_sibling() {
+    let dir = unique_temp_dir("unlatch_p0_dot");
+    let sibling = dir.join("example");
+    fs::write(&sibling, b"sibling-must-survive").unwrap();
+
+    let dir_verbatim = format!(r"\\?\{}", dir.to_string_lossy());
+    let dotted_verbatim = format!(r"{dir_verbatim}\example.");
+    fs::write(&dotted_verbatim, b"dotted-victim").unwrap();
+
+    let sibling_id = query_file_object_id(&sibling).expect("sibling file id");
+    let dotted_id =
+        query_file_object_id(std::path::Path::new(&dotted_verbatim)).expect("dotted file id");
+    assert_ne!(
+        sibling_id, dotted_id,
+        "sibling `example` and `example.` must be distinct files"
+    );
+
+    // Non-verbatim path with trailing dot is ambiguous under Win32 normalization and must refuse.
+    let dotted_non_verbatim = format!(r"{}\example.", dir.to_string_lossy());
+    assert!(
+        plan_deletion(&dotted_non_verbatim).is_err(),
+        "non-verbatim trailing dot path must be refused"
+    );
+
+    // Verbatim path must delete ONLY `example.` and leave `example` untouched.
+    let report = unlock_target(
+        &dotted_verbatim,
+        &UnlockOptions {
+            delete_after_unlock: true,
+            ..Default::default()
+        },
+    )
+    .expect("verbatim delete failed");
+    assert!(
+        report.deleted_immediately,
+        "expected verbatim target deleted, warnings: {:?}",
+        report.warnings
+    );
+    assert!(
+        fs::symlink_metadata(&dotted_verbatim).is_err(),
+        "dotted file should be removed"
+    );
+    assert_eq!(
+        fs::read(&sibling).expect("sibling must still exist"),
+        b"sibling-must-survive"
+    );
+    assert_eq!(
+        query_file_object_id(&sibling),
+        Some(sibling_id),
+        "sibling file identity must be unchanged"
+    );
+
+    // Also verify trailing SPACE (`\\?\...\example `) deletes ONLY `example `, leaving `example` intact.
+    let spaced_verbatim = format!(r"{dir_verbatim}\example ");
+    fs::write(&spaced_verbatim, b"spaced-victim").unwrap();
+    let spaced_non_verbatim = format!(r"{}\example ", dir.to_string_lossy());
+    assert!(
+        plan_deletion(&spaced_non_verbatim).is_err(),
+        "non-verbatim trailing space path must be refused"
+    );
+    let spaced_report = unlock_target(
+        &spaced_verbatim,
+        &UnlockOptions {
+            delete_after_unlock: true,
+            ..Default::default()
+        },
+    )
+    .expect("verbatim trailing-space delete failed");
+    assert!(spaced_report.deleted_immediately);
+    assert!(fs::symlink_metadata(&spaced_verbatim).is_err());
+    assert_eq!(
+        fs::read(&sibling).expect("sibling must survive trailing-space delete"),
+        b"sibling-must-survive"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression test for audit Finding #2 (P0):
+/// `--pid` filtering must never narrow the pre-delete full-lock check or cause partial deletion.
+#[test]
+fn pid_filter_does_not_allow_partial_folder_deletion() {
+    let dir = unique_temp_dir("unlatch_p0_pid");
+    let unlocked = dir.join("aaa_unlocked.txt");
+    let locked_a = dir.join("mmm_locked_a.txt");
+    let locked_b = dir.join("zzz_locked_b.txt");
+    fs::write(&unlocked, b"keep-unlocked").unwrap();
+    fs::write(&locked_a, b"keep-a").unwrap();
+    fs::write(&locked_b, b"keep-b").unwrap();
+
+    let mut child_a = spawn_exclusive_locker(&locked_a);
+    let pid_a = child_a.id();
+    wait_for_ready(&mut child_a);
+
+    let mut child_b = spawn_exclusive_locker(&locked_b);
+    let pid_b = child_b.id();
+    wait_for_ready(&mut child_b);
+
+    // 1. Unrelated PID filter + delete: must skip deletion and keep ALL files intact.
+    let rep1 = unlock_target(
+        &dir.to_string_lossy(),
+        &UnlockOptions {
+            delete_after_unlock: true,
+            filter_pids: vec![999_999],
+            ..Default::default()
+        },
+    )
+    .expect("unlock failed");
+    assert!(!rep1.deleted_immediately);
+    assert!(
+        rep1.remaining_lock_count >= 2,
+        "must report unfiltered remaining lock count, got {}",
+        rep1.remaining_lock_count
+    );
+    assert!(unlocked.exists() && locked_a.exists() && locked_b.exists());
+
+    // 2. Kill only pid_a + delete while pid_b still holds locked_b:
+    //    pid_a exits, yet pid_b still locks the folder -> NO file may be deleted!
+    let rep2 = unlock_target(
+        &dir.to_string_lossy(),
+        &UnlockOptions {
+            terminate_processes: true,
+            delete_after_unlock: true,
+            filter_pids: vec![pid_a],
+            ..Default::default()
+        },
+    )
+    .expect("unlock failed");
+    assert!(!rep2.deleted_immediately);
+    assert!(rep2.remaining_lock_count >= 1);
+    assert!(
+        unlocked.exists() && locked_a.exists() && locked_b.exists(),
+        "partial folder deletion occurred while another PID still held a lock!"
+    );
+
+    // 3. Kill final locker pid_b + delete -> now all locks clear and whole folder deletes cleanly.
+    let rep3 = unlock_target(
+        &dir.to_string_lossy(),
+        &UnlockOptions {
+            terminate_processes: true,
+            delete_after_unlock: true,
+            filter_pids: vec![pid_b],
+            ..Default::default()
+        },
+    )
+    .expect("unlock failed");
+    assert!(
+        rep3.deleted_immediately,
+        "expected folder deleted once all locks cleared, warnings: {:?}",
+        rep3.warnings
+    );
+    assert!(!dir.exists());
+
+    let _ = child_a.kill();
+    let _ = child_a.wait();
+    let _ = child_b.kill();
+    let _ = child_b.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression test for audit Finding #3 (P1):
+/// Volume root aliases (`C:\.`, `C:\Windows\..`, `\\?\C:\`, and junctions to `C:\`) must all
+/// trigger whole-volume kill protection unless `--force-volume-kill` or `--pid` is specified.
+#[test]
+fn volume_root_aliases_refuse_whole_volume_kill() {
+    let base = unique_temp_dir("unlatch_p1_vol");
+    let link = base.join("to_c_root");
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(r"C:\")
+        .stdout(Stdio::null())
+        .status()
+        .expect("mklink");
+    assert!(status.success(), "mklink /J failed");
+
+    let aliases = [
+        r"C:\.".to_string(),
+        r"C:\Windows\..".to_string(),
+        r"\\?\C:\".to_string(),
+        link.to_string_lossy().into_owned(),
+    ];
+    for alias in &aliases {
+        let err = unlock_target(
+            alias,
+            &UnlockOptions {
+                terminate_processes: true,
+                ..Default::default()
+            },
+        )
+        .expect_err(&format!("{alias} must refuse whole-volume kill"));
+        assert!(
+            matches!(err, UnlatchError::Blocked(_)),
+            "expected Blocked for {alias}, got {err:?}"
+        );
+    }
+
+    let _ = fs::remove_dir(&link);
+    let _ = fs::remove_dir_all(&base);
 }

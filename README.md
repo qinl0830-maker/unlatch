@@ -10,7 +10,7 @@ Lightweight Windows utility written in Rust to inspect locked files, folders, US
 
 | Metric | unlatch (Rust + Win32) | PowerToys File Locksmith | LockHunter / USB Safely Remove |
 | --- | --- | --- | --- |
-| Binary size | ~516 KB GUI / ~758 KB CLI | ~280 MB full suite | Closed source / paid |
+| Binary size | ~556 KB GUI / ~784 KB CLI | ~280 MB full suite | Closed source / paid |
 | Idle private memory | ~2.6 MB | Suite background host | Varies |
 | Telemetry & bundled ads | None | Opt-out telemetry | Closed source |
 | Files, folders & whole volumes | Yes (NT handle table + RM + DLL modules) | Files & folders | Separate tools |
@@ -22,17 +22,20 @@ Lightweight Windows utility written in Rust to inspect locked files, folders, US
 - Dual-engine lock scanner combining Windows Restart Manager, direct NT kernel handle enumeration (`NtQuerySystemInformation`), loaded DLL/EXE module inspection, and virtual disk attachment detection (`VHD`/`VHDX`/`ISO`).
 - Deadlock-resistant name resolution with disk-type filtering and `CancelSynchronousIo` timeouts so wedged named pipes do not freeze scans.
 - Multi-layer safety guardrails:
-  - Blocks deletion of drive roots, Windows system locations, and any ancestor containing them.
-  - Deletes only the link when targeting symlinks or junctions, never their targets.
-  - Re-verifies process start time, live kernel object address, object type, and duplicated handle name before closing a remote handle.
-  - Protects critical system processes (`csrss.exe`, `lsass.exe`, etc.), checks process start times against PID reuse, and never opens PP/PPL or LSASS processes for handle duplication or VM reads.
+  - Preserves verbatim `\\?\` native paths and verifies `FILE_ID_INFO` (volume serial + file ID) before deleting; refuses ambiguous non-verbatim trailing-dot/space paths so a sibling file can never be deleted by mistake.
+  - Blocks deletion of drive roots, share roots, Windows system locations, and any ancestor containing them.
+  - Deletes only the link when targeting symlinks or junctions, never their targets, and clearly reports link-only removal.
+  - Runs an independent, unfiltered full-target lock scan before immediate deletion even when `--pid` or a GUI selection narrows unlock actions, preventing partial folder deletion.
+  - Fails closed before closing a remote handle: requires verifiable process start time (captured atomically at scan time), live non-zero kernel object address and type, and matching duplicated handle NT path; refuses whenever kernel addresses are hidden by Windows.
+  - Protects critical system processes (`csrss.exe`, `lsass.exe`, etc.), checks process start times against PID reuse, canonicalizes volume-root aliases (`D:\.`, `D:\sub\..`, junctions to `D:\`) before whole-volume kill checks, and never opens PP/PPL or LSASS processes for handle duplication or VM reads.
+  - Passes confirmed handle and process-instance identities from the GUI into the execution layer so rescans can only narrow (never widen) the confirmed scope.
   - Enables `SeDebugPrivilege` only inside a reference-counted RAII scope during active scans or unlocks, restoring it automatically when idle.
-- Honest 4-tier progressive unlocking plus one-click **Unlock & Delete** when closable file handles are present:
+- Honest 4-tier progressive unlocking plus one-click **Unlock & Delete** when verifiable closable file handles are present:
   1. Tier 1: Graceful `WM_CLOSE` (skipping Explorer desktop, taskbar, and owned dialogs; waiting up to 10s so apps asking to save are not killed).
-  2. Tier 2: Individual remote file handle closure via `DUPLICATE_CLOSE_SOURCE` with explicit risk acknowledgement.
+  2. Tier 2: Individual remote file handle closure via `DUPLICATE_CLOSE_SOURCE` with explicit risk acknowledgement and strict handle-level scoping.
   3. Tier 3: Process termination (guarded against critical processes, PID reuse, and accidental whole-volume kill).
   4. Tier 4: Bottom-up `Delete on Reboot` via `MoveFileExW` (`\\?\` long-path aware, symlink/junction guarded).
-- USB & VHDX volume inspector showing real negotiated USB link speeds, slow-port bottleneck warnings, multi-partition/multi-slot awareness, system/pagefile drive protection, and safe PnP ejection / virtual disk detachment.
+- USB & VHDX volume inspector showing real negotiated USB link speeds, slow-port bottleneck warnings, multi-partition/multi-slot protection (validates all sibling volumes behind the same removable PnP node before unlocking or ejecting), fail-closed scan diagnostics (never reports ready to eject when a volume scan failed), and safe PnP ejection / virtual disk detachment.
 - Native HiDPI Windows 11 desktop GUI (`unlatch-gui.exe`) with automatic dark/light theme sync, drag-and-drop support, system tray quick-eject menu, and `--tray` background startup.
 - Script-friendly CLI (`unlatch.exe`) with `--json` output across every subcommand.
 
@@ -40,7 +43,8 @@ Lightweight Windows utility written in Rust to inspect locked files, folders, US
 
 - Closing a remote handle inside another running process is not guaranteed lossless. Removing an open handle from a live application can destabilize or crash it. unlatch always requires explicit confirmation in the GUI or `--ack-handle-risk` in the CLI.
 - User-mode APIs cannot duplicate or close handles inside Protected Process Light targets or kernel drivers, and closing a file handle cannot unload a loaded DLL or memory-mapped executable. unlatch classifies these locks honestly and guides you to close/terminate the process, detach the virtual disk, or schedule delete-on-reboot.
-- Standard user mode only sees accessible current-user processes. Use the **Elevate (Admin)** button or an elevated shell to inspect elevated/system locks and to schedule delete-on-reboot.
+- Standard user mode only sees accessible current-user processes, and modern Windows builds hide kernel handle object addresses from non-elevated callers. Because unlatch refuses to close a remote handle without verifying its kernel object identity (fail-closed against handle-value reuse), Tier 2 individual handle release and Tier 4 delete-on-reboot require **Administrator** privileges. Use the **Elevate (Admin)** button or an elevated shell to inspect elevated/system locks, release individual handles safely, or schedule delete-on-reboot.
+- CLI exit codes strictly reflect the requested goal: `unlock --delete` returns `0` only if the target was actually deleted; `unlock --delete-on-reboot` returns `0` only if registration succeeded; `eject --dry-run` returns non-zero whenever a volume scan failed or locks remain.
 - Unsigned Windows binaries that query system handle tables and call `DuplicateHandle` may trigger heuristic SmartScreen or antivirus warnings until open-source code signing is added. All official releases are built reproducibly via GitHub Actions with published `SHA256SUMS.txt`.
 
 ## Desktop GUI & System Tray

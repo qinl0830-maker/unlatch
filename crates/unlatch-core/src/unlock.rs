@@ -23,8 +23,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::error::{Result, UnlatchError};
 use crate::identity::{query_image_path, query_process_start_time};
 use crate::model::{
-    LockEntry, LockKind, TargetKind, UnlockActionOutcome, UnlockReport, UnlockTier,
+    ConfirmedLock, LockEntry, LockKind, TargetKind, UnlockActionOutcome, UnlockReport, UnlockTier,
 };
+use crate::path::{eq_path_ci, is_volume_or_share_root};
 use crate::privilege::{
     DebugPrivilegeGuard, SafeHandle, is_current_process_elevated, to_wide_null,
 };
@@ -63,8 +64,13 @@ pub struct UnlockOptions {
     pub delete_after_unlock: bool,
     /// Tier 4: Schedule target deletion on next Windows reboot (requires Administrator).
     pub delete_on_reboot: bool,
-    /// Optional PID filter; when non-empty, only matching PIDs are targeted.
+    /// Optional PID filter; when non-empty, only matching PIDs are targeted by unlock tiers.
+    /// Does NOT narrow the full lock check required before deleting a file or folder.
     pub filter_pids: Vec<u32>,
+    /// Optional explicit lock identities confirmed by the user (e.g. from a GUI confirmation
+    /// dialog). Rescans can only narrow this set: newly appearing processes or unrelated handles
+    /// inside the same process are never touched.
+    pub confirmed_locks: Option<Vec<ConfirmedLock>>,
 }
 
 pub fn unlock_target(target: &str, opts: &UnlockOptions) -> Result<UnlockReport> {
@@ -89,10 +95,14 @@ pub fn unlock_target(target: &str, opts: &UnlockOptions) -> Result<UnlockReport>
 
     let initial_scan = scan_target(target, ScanOptions::default())?;
 
-    if opts.terminate_processes
-        && initial_scan.target_kind == TargetKind::Volume
-        && opts.filter_pids.is_empty()
-        && !opts.allow_volume_kill
+    let is_volume = initial_scan.target_kind == TargetKind::Volume
+        || is_volume_or_share_root(&initial_scan.normalized_dos_path);
+    let has_explicit_kill_scope = !opts.filter_pids.is_empty()
+        || opts.confirmed_locks.as_ref().is_some_and(|c| {
+            let unique_pids: HashSet<u32> = c.iter().map(|l| l.pid).collect();
+            unique_pids.len() == 1
+        });
+    if opts.terminate_processes && is_volume && !has_explicit_kill_scope && !opts.allow_volume_kill
     {
         return Err(UnlatchError::Blocked(format!(
             "refusing to terminate every process holding files on {}: select specific PIDs (--pid) or pass --force-volume-kill",
@@ -100,28 +110,45 @@ pub fn unlock_target(target: &str, opts: &UnlockOptions) -> Result<UnlockReport>
         )));
     }
 
-    let initial_locks = filter_locks(initial_scan.locks, &opts.filter_pids);
-    let initial_lock_count = initial_locks.len();
+    let mut all_locks = initial_scan.locks;
+    let mut last_nt_scan_error = initial_scan.diagnostics.nt_scan_error;
+    let initial_lock_count = all_locks.len();
 
     let mut actions = Vec::new();
     let mut warnings = initial_scan.diagnostics.warnings;
-    let mut active_locks = initial_locks;
+
+    if let Some(confirmed) = &opts.confirmed_locks
+        && !confirmed.is_empty()
+        && select_locks_for_action(
+            &all_locks,
+            opts,
+            opts.close_handles && !opts.close_windows && !opts.terminate_processes,
+        )
+        .is_empty()
+        && (opts.close_windows || opts.close_handles || opts.terminate_processes)
+    {
+        warnings.push(
+            "Confirmed lock(s) are no longer present in the latest scan; no process or handle was touched."
+                .into(),
+        );
+    }
 
     // Tier 1: Graceful window close (WM_CLOSE) of main windows only.
     // PIDs asked to close; Tier 3 will not kill one that is still showing a window afterwards.
     let mut asked_to_close: HashSet<u32> = HashSet::new();
-    if opts.close_windows && !active_locks.is_empty() {
+    let tier1_locks = select_locks_for_action(&all_locks, opts, false);
+    if opts.close_windows && !tier1_locks.is_empty() {
         let windows = snapshot_visible_windows();
-        let pids: HashSet<u32> = active_locks.iter().map(|l| l.pid).collect();
+        let pids: HashSet<u32> = tier1_locks.iter().map(|l| l.pid).collect();
         let mut sent_any = false;
         for pid in pids {
             if let Some(win_list) = windows.get(&pid) {
-                let name = find_name(&active_locks, pid);
+                let name = find_name(&tier1_locks, pid);
                 let is_explorer = name
                     .as_deref()
                     .is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"));
                 let explorer_titles = if is_explorer {
-                    explorer_titles_for(&active_locks, pid)
+                    explorer_titles_for(&tier1_locks, pid)
                 } else {
                     HashSet::new()
                 };
@@ -166,7 +193,7 @@ pub fn unlock_target(target: &str, opts: &UnlockOptions) -> Result<UnlockReport>
                 actions.push(UnlockActionOutcome {
                     tier: UnlockTier::CloseWindows,
                     pid: Some(pid),
-                    process_name: find_name(&active_locks, pid),
+                    process_name: find_name(&tier1_locks, pid),
                     handle_value: None,
                     target_path: None,
                     succeeded: false,
@@ -180,15 +207,18 @@ pub fn unlock_target(target: &str, opts: &UnlockOptions) -> Result<UnlockReport>
             wait_for_exit(&asked_to_close, TIER1_GRACE);
             std::thread::sleep(Duration::from_millis(300));
             let rescan = scan_target(target, ScanOptions::default())?;
-            active_locks = filter_locks(rescan.locks, &opts.filter_pids);
+            last_nt_scan_error = rescan.diagnostics.nt_scan_error;
+            all_locks = rescan.locks;
         }
     }
 
     // Tier 2: Individual remote handle close (opt-in, explicit risk acknowledgement required).
-    if opts.close_handles && !active_locks.is_empty() {
+    // When `confirmed_locks` is provided, only the exact confirmed handle slot(s) are closed.
+    let tier2_locks = select_locks_for_action(&all_locks, opts, true);
+    if opts.close_handles && !tier2_locks.is_empty() {
         let current_pid = unsafe { GetCurrentProcessId() };
         let mut attempted_any = false;
-        for lock in &active_locks {
+        for lock in &tier2_locks {
             if lock.pid == current_pid || lock.pid == 0 || lock.pid == 4 {
                 continue;
             }
@@ -248,13 +278,15 @@ pub fn unlock_target(target: &str, opts: &UnlockOptions) -> Result<UnlockReport>
         if attempted_any {
             std::thread::sleep(Duration::from_millis(150));
             let rescan = scan_target(target, ScanOptions::default())?;
-            active_locks = filter_locks(rescan.locks, &opts.filter_pids);
+            last_nt_scan_error = rescan.diagnostics.nt_scan_error;
+            all_locks = rescan.locks;
         }
     }
 
     // Tier 3: Process termination, guarded against critical processes and PID reuse.
-    if opts.terminate_processes && !active_locks.is_empty() {
-        let pids: HashSet<u32> = active_locks.iter().map(|l| l.pid).collect();
+    let tier3_locks = select_locks_for_action(&all_locks, opts, false);
+    if opts.terminate_processes && !tier3_locks.is_empty() {
+        let pids: HashSet<u32> = tier3_locks.iter().map(|l| l.pid).collect();
         let mut killed_any = false;
         let windows_now = if asked_to_close.is_empty() {
             Default::default()
@@ -266,7 +298,7 @@ pub fn unlock_target(target: &str, opts: &UnlockOptions) -> Result<UnlockReport>
                 actions.push(UnlockActionOutcome {
                     tier: UnlockTier::TerminateProcess,
                     pid: Some(pid),
-                    process_name: find_name(&active_locks, pid),
+                    process_name: find_name(&tier3_locks, pid),
                     handle_value: None,
                     target_path: None,
                     succeeded: false,
@@ -277,17 +309,16 @@ pub fn unlock_target(target: &str, opts: &UnlockOptions) -> Result<UnlockReport>
                 });
                 continue;
             }
-            let expected_start = active_locks
+            let expected_start = tier3_locks
                 .iter()
-                .find(|l| l.pid == pid)
-                .and_then(|l| l.process_start_time);
+                .find_map(|l| (l.pid == pid).then_some(l.process_start_time).flatten());
             match terminate_pid(pid, expected_start) {
                 Ok(()) => {
                     killed_any = true;
                     actions.push(UnlockActionOutcome {
                         tier: UnlockTier::TerminateProcess,
                         pid: Some(pid),
-                        process_name: find_name(&active_locks, pid),
+                        process_name: find_name(&tier3_locks, pid),
                         handle_value: None,
                         target_path: None,
                         succeeded: true,
@@ -297,7 +328,7 @@ pub fn unlock_target(target: &str, opts: &UnlockOptions) -> Result<UnlockReport>
                 Err(err) => actions.push(UnlockActionOutcome {
                     tier: UnlockTier::TerminateProcess,
                     pid: Some(pid),
-                    process_name: find_name(&active_locks, pid),
+                    process_name: find_name(&tier3_locks, pid),
                     handle_value: None,
                     target_path: None,
                     succeeded: false,
@@ -308,21 +339,34 @@ pub fn unlock_target(target: &str, opts: &UnlockOptions) -> Result<UnlockReport>
         if killed_any {
             std::thread::sleep(Duration::from_millis(250));
             let rescan = scan_target(target, ScanOptions::default())?;
-            active_locks = filter_locks(rescan.locks, &opts.filter_pids);
+            last_nt_scan_error = rescan.diagnostics.nt_scan_error;
+            all_locks = rescan.locks;
         }
     }
 
-    // Optional immediate deletion: only when the planned object is unchanged and, for real
-    // files and folders, no locks remain (a partial recursive delete is worse than none).
+    // Optional immediate deletion: ALWAYS base the decision on an independent, unfiltered full
+    // scan of the target so PID/selection filters can never cause partial directory deletion.
     let mut deleted_immediately = false;
     if opts.delete_after_unlock
         && let Some(plan) = &deletion_plan
     {
-        if !plan.is_link && !active_locks.is_empty() {
+        if !plan.is_link {
+            let full_rescan = scan_target(target, ScanOptions::default())?;
+            last_nt_scan_error = full_rescan.diagnostics.nt_scan_error;
+            all_locks = full_rescan.locks;
+        }
+        if !plan.is_link
+            && let Some(scan_err) = &last_nt_scan_error
+        {
+            warnings.push(format!(
+                "Skipped immediate deletion of '{}': lock scan failed ({scan_err}).",
+                plan.delete_path
+            ));
+        } else if !plan.is_link && !all_locks.is_empty() {
             warnings.push(format!(
                 "Skipped immediate deletion of '{}': {} lock(s) remain.",
                 plan.delete_path,
-                active_locks.len()
+                all_locks.len()
             ));
         } else {
             match execute_deletion(target, plan) {
@@ -370,29 +414,36 @@ pub fn unlock_target(target: &str, opts: &UnlockOptions) -> Result<UnlockReport>
         }
     }
 
+    let deleted_was_link = deletion_plan.as_ref().is_some_and(|p| p.is_link);
     Ok(UnlockReport {
         target: initial_scan.normalized_dos_path,
         deletion_target: deletion_plan.map(|p| p.delete_path),
+        deleted_was_link,
         initial_lock_count,
-        remaining_lock_count: active_locks.len(),
+        remaining_lock_count: all_locks.len(),
         actions,
         deleted_immediately,
         scheduled_delete_on_reboot,
+        scan_incomplete: last_nt_scan_error.is_some(),
         warnings,
     })
 }
 
-/// Deletes exactly what `plan` describes. The plan is recomputed first so a folder that was
-/// swapped for a junction (or vice versa) while the unlock tiers ran is refused.
+/// Deletes exactly what `plan` describes, using the verbatim native path and confirming via
+/// `FILE_ID_INFO` / `DeletionPlan` that the target was neither swapped nor aliased.
 fn execute_deletion(target: &str, plan: &DeletionPlan) -> Result<()> {
     let current = plan_deletion(target)?;
-    if &current != plan {
+    if current.native_path != plan.native_path
+        || current.is_link != plan.is_link
+        || current.is_dir != plan.is_dir
+        || current.file_id != plan.file_id
+    {
         return Err(UnlatchError::Blocked(format!(
             "target changed during unlock (now '{}' -> '{}'); deletion aborted",
             current.delete_path, current.resolved_path
         )));
     }
-    let path = Path::new(&plan.delete_path);
+    let path = &plan.native_path;
     let res = match (plan.is_link, plan.is_dir) {
         // Removing a directory link or junction with remove_dir never touches its target.
         (true, true) => std::fs::remove_dir(path),
@@ -411,7 +462,7 @@ const MAX_REBOOT_DELETE_ENTRIES: usize = 10_000;
 /// only remove empty folders. Returns how many entries were registered.
 fn schedule_plan_on_reboot(plan: &DeletionPlan) -> Result<usize> {
     require_elevation()?;
-    let root = Path::new(&plan.delete_path);
+    let root = plan.native_path.as_path();
     ensure_no_reparse_ancestors(root)?;
     let mut entries = Vec::new();
     if plan.is_dir && !plan.is_link {
@@ -509,15 +560,28 @@ fn register_delete_on_reboot(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn filter_locks(locks: Vec<LockEntry>, filter_pids: &[u32]) -> Vec<LockEntry> {
-    if filter_pids.is_empty() {
-        locks
-    } else {
-        locks
-            .into_iter()
-            .filter(|l| filter_pids.contains(&l.pid))
-            .collect()
-    }
+/// Selects the subset of scanned locks eligible for Tier 1/2/3 actions, strictly narrowing to
+/// `opts.filter_pids` and (when supplied) `opts.confirmed_locks`.
+pub(crate) fn select_locks_for_action(
+    locks: &[LockEntry],
+    opts: &UnlockOptions,
+    handle_level: bool,
+) -> Vec<LockEntry> {
+    locks
+        .iter()
+        .filter(|l| opts.filter_pids.is_empty() || opts.filter_pids.contains(&l.pid))
+        .filter(|l| match &opts.confirmed_locks {
+            None => true,
+            Some(confirmed) => {
+                if handle_level {
+                    confirmed.iter().any(|c| c.matches_lock(l))
+                } else {
+                    confirmed.iter().any(|c| c.matches_process(l))
+                }
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 /// How long Tier 1 waits for closed apps to exit before later tiers act.
@@ -620,10 +684,52 @@ fn find_name(locks: &[LockEntry], pid: u32) -> Option<String> {
         .map(|l| l.process_name.clone())
 }
 
+/// Fail-closed verification that the live handle table slot still holds the exact kernel object
+/// and type recorded at scan time. Refuses whenever object identity was hidden (`None` or `0`).
+pub(crate) fn verify_kernel_handle_identity(
+    expected_object: Option<u64>,
+    expected_type: Option<u16>,
+    actual: Option<(usize, u16)>,
+    pid: u32,
+    handle_value: usize,
+) -> Result<()> {
+    let Some(exp_obj) = expected_object.filter(|&o| o != 0) else {
+        return Err(UnlatchError::Blocked(format!(
+            "handle 0x{handle_value:x} in PID {pid} has no verifiable kernel object address (Windows hides kernel addresses without Administrator privileges); elevate and rescan before closing"
+        )));
+    };
+    let Some(exp_type) = expected_type else {
+        return Err(UnlatchError::Blocked(format!(
+            "handle 0x{handle_value:x} in PID {pid} has no recorded object type; refusing to close"
+        )));
+    };
+    let Some((actual_obj, actual_type)) = actual else {
+        return Err(UnlatchError::Blocked(format!(
+            "handle 0x{handle_value:x} is no longer open in PID {pid}"
+        )));
+    };
+    if actual_type != exp_type {
+        return Err(UnlatchError::Blocked(format!(
+            "handle 0x{handle_value:x} now refers to a different kind of object"
+        )));
+    }
+    if actual_obj == 0 {
+        return Err(UnlatchError::Blocked(format!(
+            "live kernel object address for handle 0x{handle_value:x} in PID {pid} is hidden; refusing to close without verifiable object identity"
+        )));
+    }
+    if actual_obj as u64 != exp_obj {
+        return Err(UnlatchError::Blocked(format!(
+            "handle 0x{handle_value:x} was reused for a different kernel object since the scan"
+        )));
+    }
+    Ok(())
+}
+
 /// Closes the scanned handle inside its owner process, but only after re-verifying, right
 /// before the close, that the PID still names the same process, the handle slot still holds the
-/// same kernel object, and the handle still resolves to the locked path. Any check that cannot
-/// be performed refuses the close.
+/// exact same kernel object and type, and the handle still resolves to the locked path. Any
+/// check that cannot be performed refuses the close.
 pub fn close_remote_handle(lock: &LockEntry) -> Result<()> {
     let pid = lock.pid;
     let Some(handle_value) = lock.handle_value else {
@@ -641,6 +747,16 @@ pub fn close_remote_handle(lock: &LockEntry) -> Result<()> {
             "no NT path was recorded for this handle".into(),
         ));
     };
+    // Fail fast before opening the remote process when object identity was hidden at scan time.
+    if lock.kernel_object.filter(|&o| o != 0).is_none() || lock.object_type_index.is_none() {
+        verify_kernel_handle_identity(
+            lock.kernel_object,
+            lock.object_type_index,
+            None,
+            pid,
+            handle_value,
+        )?;
+    }
 
     let raw_proc = unsafe {
         OpenProcess(
@@ -666,26 +782,15 @@ pub fn close_remote_handle(lock: &LockEntry) -> Result<()> {
         )));
     }
 
-    // 2. Same slot, same kernel object.
-    match lookup_handle_entry(pid, handle_value)? {
-        None => {
-            return Err(UnlatchError::Blocked(format!(
-                "handle 0x{handle_value:x} is no longer open in PID {pid}"
-            )));
-        }
-        Some((object, type_index)) => {
-            if lock.object_type_index.is_some_and(|t| t != type_index) {
-                return Err(UnlatchError::Blocked(format!(
-                    "handle 0x{handle_value:x} now refers to a different kind of object"
-                )));
-            }
-            if lock.kernel_object.is_some_and(|o| o != object as u64) {
-                return Err(UnlatchError::Blocked(format!(
-                    "handle 0x{handle_value:x} was reused for a different object since the scan"
-                )));
-            }
-        }
-    }
+    // 2. Same slot, same kernel object and type (fails closed when hidden or changed).
+    let actual_entry = lookup_handle_entry(pid, handle_value)?;
+    verify_kernel_handle_identity(
+        lock.kernel_object,
+        lock.object_type_index,
+        actual_entry,
+        pid,
+        handle_value,
+    )?;
 
     // 3. Same name: duplicate it locally and re-read its NT path.
     let mut local: HANDLE = ptr::null_mut();
@@ -705,7 +810,7 @@ pub fn close_remote_handle(lock: &LockEntry) -> Result<()> {
         return Err(UnlatchError::win32("DuplicateHandle(verify)", code));
     }
     match resolve_owned_handle_name(local) {
-        Ok(Some(name)) if name.eq_ignore_ascii_case(expected_name) => {}
+        Ok(Some(name)) if eq_path_ci(&name, expected_name) => {}
         Ok(Some(name)) => {
             return Err(UnlatchError::Blocked(format!(
                 "handle 0x{handle_value:x} now refers to '{name}', not the locked path"
@@ -958,5 +1063,131 @@ mod reboot_delete_tests {
         let _ = std::fs::remove_dir(tree.join("link"));
         let _ = std::fs::remove_dir(&via);
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod audit_security_tests {
+    use super::*;
+    use crate::model::{ProcessAccess, ScanEngine};
+
+    fn sample_lock(pid: u32, start: u64, handle: usize, obj: Option<u64>) -> LockEntry {
+        LockEntry {
+            pid,
+            process_name: "app.exe".into(),
+            exe_path: None,
+            access: ProcessAccess::Full,
+            is_elevated: Some(false),
+            has_visible_window: false,
+            window_titles: Vec::new(),
+            lock_kind: LockKind::FileHandle,
+            detected_by: ScanEngine::NtHandleTable,
+            handle_value: Some(handle),
+            granted_access: Some(0x12019f),
+            locked_path: r"C:\Temp\demo.txt".into(),
+            nt_path: Some(r"\Device\HarddiskVolume1\Temp\demo.txt".into()),
+            can_attempt_handle_close: obj.is_some(),
+            process_start_time: Some(start),
+            kernel_object: obj,
+            object_type_index: Some(42),
+            note: None,
+        }
+    }
+
+    #[test]
+    fn kernel_handle_identity_fails_closed_when_hidden_or_changed() {
+        // Missing / zero expected kernel object must always fail closed.
+        assert!(
+            verify_kernel_handle_identity(None, Some(42), Some((0x1234, 42)), 10, 0x8).is_err()
+        );
+        assert!(
+            verify_kernel_handle_identity(Some(0), Some(42), Some((0x1234, 42)), 10, 0x8).is_err()
+        );
+        // Missing object type or closed handle slot must fail closed.
+        assert!(
+            verify_kernel_handle_identity(Some(0x1234), None, Some((0x1234, 42)), 10, 0x8).is_err()
+        );
+        assert!(verify_kernel_handle_identity(Some(0x1234), Some(42), None, 10, 0x8).is_err());
+        // Live hidden object address (0) must fail closed.
+        assert!(
+            verify_kernel_handle_identity(Some(0x1234), Some(42), Some((0, 42)), 10, 0x8).is_err()
+        );
+        // Reopened handle with a new FILE_OBJECT or different type must fail closed.
+        assert!(
+            verify_kernel_handle_identity(Some(0x1234), Some(42), Some((0x5678, 42)), 10, 0x8)
+                .is_err()
+        );
+        assert!(
+            verify_kernel_handle_identity(Some(0x1234), Some(42), Some((0x1234, 99)), 10, 0x8)
+                .is_err()
+        );
+        // Exact match succeeds.
+        assert!(
+            verify_kernel_handle_identity(Some(0x1234), Some(42), Some((0x1234, 42)), 10, 0x8)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn confirmed_locks_narrow_to_single_handle_and_ignore_new_processes() {
+        let h1 = sample_lock(100, 5000, 0x10, Some(0xaaa1));
+        let h2 = sample_lock(100, 5000, 0x20, Some(0xaaa2));
+        let other_pid = sample_lock(200, 6000, 0x30, Some(0xbbb1));
+        let all = vec![h1.clone(), h2.clone(), other_pid.clone()];
+
+        // User confirmed ONLY handle 0x10 inside PID 100.
+        let opts = UnlockOptions {
+            close_handles: true,
+            ack_handle_risk: true,
+            confirmed_locks: Some(vec![ConfirmedLock::of(&h1)]),
+            ..Default::default()
+        };
+        let handle_selected = select_locks_for_action(&all, &opts, true);
+        assert_eq!(handle_selected.len(), 1);
+        assert_eq!(handle_selected[0].handle_value, Some(0x10));
+        assert_eq!(handle_selected[0].kernel_object, Some(0xaaa1));
+
+        // Process-level tiers match PID 100 (same start time) and never touch newly arrived PID 200.
+        let proc_selected = select_locks_for_action(&all, &opts, false);
+        assert!(proc_selected.iter().all(|l| l.pid == 100));
+
+        // Reused PID 100 with a different start time must NOT match.
+        let reused_pid = sample_lock(100, 9999, 0x10, Some(0xaaa1));
+        assert!(select_locks_for_action(&[reused_pid], &opts, true).is_empty());
+        assert!(
+            select_locks_for_action(&[sample_lock(100, 9999, 0x10, Some(0xaaa1))], &opts, false)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn execute_deletion_refuses_when_file_was_replaced_after_planning() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("unlatch_swap_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("victim.txt");
+        let replacement = dir.join("replacement.txt");
+        std::fs::write(&file, b"original").unwrap();
+
+        let plan = plan_deletion(&file.to_string_lossy()).expect("plan failed");
+        assert!(
+            plan.file_id.is_some(),
+            "expected NTFS/ReFS file id on temp volume"
+        );
+
+        // Replace `file` with a different file object (new FileId).
+        std::fs::write(&replacement, b"do not delete me").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::rename(&replacement, &file).unwrap();
+
+        let err = execute_deletion(&file.to_string_lossy(), &plan)
+            .expect_err("execute_deletion must refuse when FileId changed");
+        assert!(matches!(err, UnlatchError::Blocked(_)));
+        assert_eq!(std::fs::read(&file).unwrap(), b"do not delete me");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

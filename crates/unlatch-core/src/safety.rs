@@ -1,68 +1,179 @@
 //! Guard rails for destructive operations: deciding exactly what a delete request removes,
-//! refusing volume roots and critical OS locations, and refusing to terminate critical or
-//! re-used processes.
+//! refusing volume roots and critical OS locations, preserving verbatim native paths and file IDs,
+//! and refusing to terminate critical or re-used processes.
 
 use std::fs;
 use std::os::windows::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    OPEN_EXISTING,
+};
 
 use crate::error::{Result, UnlatchError};
 use crate::path::{
-    eq_path_ci, is_drive_root, is_same_or_descendant_ci, normalize_drive_shorthand,
-    strip_verbatim_prefix,
+    eq_path_ci, is_drive_root, is_same_or_descendant_ci, is_volume_or_share_root,
+    normalize_drive_shorthand, strip_verbatim_prefix, to_verbatim_path,
 };
+use crate::privilege::{SafeHandle, to_wide_null};
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+/// Stable NTFS/ReFS/FAT filesystem identity for a specific file, directory, or reparse point,
+/// used to confirm that the object deleted after unlock is the exact object planned up front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileObjectId {
+    pub volume_serial: u64,
+    pub file_id: [u8; 16],
+}
+
+/// Queries the object identity of `native_path` without following symlinks or junctions and
+/// without requesting read/write access (so it succeeds even on exclusively locked files).
+pub fn query_file_object_id(native_path: &Path) -> Option<FileObjectId> {
+    let wide = to_wide_null(&native_path.to_string_lossy());
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0, // metadata-only open works even when exclusively locked
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    let handle = SafeHandle::from_raw(raw)?;
+
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.raw(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Some(FileObjectId {
+            volume_serial: info.VolumeSerialNumber,
+            file_id: info.FileId.Identifier,
+        });
+    }
+
+    // Fallback for filesystems (e.g. FAT32 / older exFAT) that do not implement FileIdInfo.
+    let mut basic: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle.raw(), &mut basic) };
+    if ok != 0 {
+        let mut id = [0u8; 16];
+        id[0..4].copy_from_slice(&basic.nFileIndexLow.to_le_bytes());
+        id[4..8].copy_from_slice(&basic.nFileIndexHigh.to_le_bytes());
+        return Some(FileObjectId {
+            volume_serial: basic.dwVolumeSerialNumber as u64,
+            file_id: id,
+        });
+    }
+    None
+}
 
 /// The exact object a delete request will remove, resolved once up front so the confirmation
 /// shown to the user and the path actually deleted can never diverge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletionPlan {
-    /// Path that will actually be removed. For a symlink or junction this is the link itself.
+    /// Verbatim `\\?\...` native path passed to all OS deletion/metadata APIs so Windows never
+    /// strips trailing dots/spaces or misinterprets reserved device names.
+    pub native_path: PathBuf,
+    /// Human-readable display path (UI/logs ONLY; never passed to filesystem mutation APIs).
     pub delete_path: String,
-    /// Fully resolved path of the selected object (the link target for links).
+    /// Fully resolved display path of the selected object (the link target for links).
     pub resolved_path: String,
+    /// Stable filesystem identity of `native_path` at plan time, re-checked right before delete.
+    pub file_id: Option<FileObjectId>,
     /// True when the selected path is a symlink, junction, or mount-point folder. Only the link
     /// is removed; whatever it points at is left untouched.
     pub is_link: bool,
     pub is_dir: bool,
 }
 
+/// Returns true when a non-verbatim input has a path component ending in `.` or ` ` (excluding
+/// `.` and `..`), which standard Win32 path parsing would silently strip and alias to another file.
+fn has_non_verbatim_ambiguous_component(path: &str) -> bool {
+    if path.starts_with(r"\\?\") {
+        return false;
+    }
+    for comp in path.split(['\\', '/']) {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            continue;
+        }
+        if comp.ends_with('.') || comp.ends_with(' ') {
+            return true;
+        }
+    }
+    false
+}
+
 /// Resolves `input` into a [`DeletionPlan`], or refuses it when it names a volume root,
-/// a share root, or a protected Windows location.
+/// a share root, an ambiguous non-verbatim special path, or a protected Windows location.
 pub fn plan_deletion(input: &str) -> Result<DeletionPlan> {
-    let trimmed = input.trim().trim_matches('"');
-    if trimmed.is_empty() {
+    let unquoted = input.trim_matches(['"', '\r', '\n']);
+    if unquoted.trim().is_empty() {
         return Err(UnlatchError::InvalidPath("path is empty".into()));
     }
-    let candidate = normalize_drive_shorthand(trimmed);
-    if is_drive_root(&candidate) {
+    let is_verbatim_input = unquoted.starts_with(r"\\?\");
+    if !is_verbatim_input && has_non_verbatim_ambiguous_component(unquoted) {
+        return Err(UnlatchError::Blocked(format!(
+            "refusing ambiguous non-verbatim path '{unquoted}' (trailing dot or space would be stripped by Windows and could hit a sibling file); pass an explicit \\\\?\\ verbatim path"
+        )));
+    }
+
+    let candidate = if is_verbatim_input {
+        unquoted.to_string()
+    } else {
+        normalize_drive_shorthand(unquoted)
+    };
+    if is_drive_root(&candidate) || is_volume_or_share_root(&candidate) {
         return Err(UnlatchError::Blocked(format!(
             "refusing to delete the volume root {candidate}"
         )));
     }
 
-    // `absolute` does not follow links, unlike `canonicalize`.
-    let abs = std::path::absolute(&candidate)?;
-    let abs_str = display_path(&abs.to_string_lossy());
+    // `absolute` does not follow links, unlike `canonicalize`. Preserve verbatim inputs intact.
+    let abs = if is_verbatim_input {
+        PathBuf::from(&candidate)
+    } else {
+        std::path::absolute(&candidate)?
+    };
+    let abs_verbatim = to_verbatim_path(&abs)?;
+    let abs_display = display_path(&abs_verbatim.to_string_lossy());
 
-    let meta = fs::symlink_metadata(&abs).map_err(|_| UnlatchError::NotFound(abs_str.clone()))?;
+    let meta = fs::symlink_metadata(&abs_verbatim)
+        .map_err(|_| UnlatchError::NotFound(abs_display.clone()))?;
     // `is_symlink` is true for name-surrogate reparse points (symlinks, junctions, mount
     // folders) but false for OneDrive placeholders and other data reparse points.
     let is_link = meta.file_type().is_symlink();
 
-    let (delete_path, resolved_path, is_dir) = if is_link {
-        let resolved = fs::canonicalize(&abs)
+    let (native_path, delete_path, resolved_path, is_dir) = if is_link {
+        let resolved = fs::canonicalize(&abs_verbatim)
             .map(|p| display_path(&p.to_string_lossy()))
-            .unwrap_or_else(|_| abs_str.clone());
+            .unwrap_or_else(|_| abs_display.clone());
         let is_dir = meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0;
-        (abs_str, resolved, is_dir)
+        (abs_verbatim, abs_display, resolved, is_dir)
     } else {
-        let resolved = display_path(&fs::canonicalize(&abs)?.to_string_lossy());
-        (resolved.clone(), resolved, meta.is_dir())
+        let canon = fs::canonicalize(&abs_verbatim)?;
+        let canon_verbatim = to_verbatim_path(&canon)?;
+        let resolved_disp = display_path(&canon_verbatim.to_string_lossy());
+        (
+            canon_verbatim,
+            resolved_disp.clone(),
+            resolved_disp,
+            meta.is_dir(),
+        )
     };
 
-    if is_drive_root(&delete_path) || Path::new(&delete_path).parent().is_none() {
+    if is_volume_or_share_root(&delete_path) {
         return Err(UnlatchError::Blocked(format!(
             "refusing to delete the root of a volume or share: {delete_path}"
         )));
@@ -72,9 +183,13 @@ pub fn plan_deletion(input: &str) -> Result<DeletionPlan> {
         return Err(UnlatchError::Blocked(reason));
     }
 
+    let file_id = query_file_object_id(&native_path);
+
     Ok(DeletionPlan {
+        native_path,
         delete_path,
         resolved_path,
+        file_id,
         is_link,
         is_dir,
     })
@@ -260,12 +375,24 @@ mod tests {
 
     #[test]
     fn refuses_volume_roots_without_touching_disk() {
-        for p in ["C:", r"C:\", "c", "C:/", r"  E:\  "] {
+        for p in ["C:", r"C:\", "c", "C:/", r"  E:\  ", r"C:\.", r"\\?\C:\"] {
             assert!(
                 matches!(plan_deletion(p), Err(UnlatchError::Blocked(_))),
                 "expected volume root refusal for {p:?}"
             );
         }
+    }
+
+    #[test]
+    fn refuses_ambiguous_non_verbatim_trailing_dot() {
+        assert!(matches!(
+            plan_deletion(r"C:\Temp\example."),
+            Err(UnlatchError::Blocked(_))
+        ));
+        assert!(matches!(
+            plan_deletion(r"C:\Temp\example "),
+            Err(UnlatchError::Blocked(_))
+        ));
     }
 
     #[test]

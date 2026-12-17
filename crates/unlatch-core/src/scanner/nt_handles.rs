@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::aligned::AlignedBuf;
 use crate::error::{Result, UnlatchError};
-use crate::identity::sensitive_process_reason;
+use crate::identity::{query_process_start_time, sensitive_process_reason};
 use crate::model::TargetKind;
 use crate::path::{DosDeviceMap, ResolvedTarget, normalize_dos_path};
 use crate::privilege::{SafeHandle, to_wide_null};
@@ -105,6 +105,8 @@ unsafe extern "system" {
 #[derive(Debug, Clone)]
 pub struct NtHandleHit {
     pub pid: u32,
+    /// Creation time captured from the same opened process handle used to duplicate `handle_value`.
+    pub process_start_time: Option<u64>,
     pub handle_value: usize,
     pub granted_access: u32,
     pub nt_path: String,
@@ -117,6 +119,8 @@ pub struct NtHandleHit {
 #[derive(Debug, Clone)]
 pub struct ModuleLockHit {
     pub pid: u32,
+    /// Creation time captured from the same opened process handle used to enumerate modules.
+    pub process_start_time: Option<u64>,
     pub module_dos_path: String,
 }
 
@@ -527,6 +531,7 @@ pub fn scan_nt_handles(
             stats.processes_access_denied += 1;
             continue;
         };
+        let proc_start_time = query_process_start_time(proc_guard.raw());
 
         for (handle_val, granted_access, object_address, object_type_index) in handles {
             let mut dup_handle: HANDLE = ptr::null_mut();
@@ -554,6 +559,7 @@ pub fn scan_nt_handles(
                             .unwrap_or_else(|| nt_path.clone());
                         hits.push(NtHandleHit {
                             pid,
+                            process_start_time: proc_start_time,
                             handle_value: handle_val,
                             granted_access,
                             nt_path,
@@ -673,6 +679,7 @@ pub fn scan_loaded_modules(target: &ResolvedTarget) -> (Vec<ModuleLockHit>, usiz
         let Some(proc_guard) = SafeHandle::from_raw(proc_raw) else {
             continue;
         };
+        let proc_start_time = query_process_start_time(proc_guard.raw());
         let Some(modules) = enum_modules(proc_guard.raw()) else {
             continue;
         };
@@ -687,6 +694,7 @@ pub fn scan_loaded_modules(target: &ResolvedTarget) -> (Vec<ModuleLockHit>, usiz
                 if seen.insert(key) {
                     hits.push(ModuleLockHit {
                         pid,
+                        process_start_time: proc_start_time,
                         module_dos_path: clean,
                     });
                 }

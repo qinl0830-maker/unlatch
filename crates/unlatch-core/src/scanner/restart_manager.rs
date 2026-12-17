@@ -12,6 +12,8 @@ use crate::privilege::{from_wide_null_terminated, to_wide_null};
 #[derive(Debug, Clone)]
 pub struct RmLockHit {
     pub pid: u32,
+    /// Original process start time reported directly by Restart Manager (`RM_UNIQUE_PROCESS`).
+    pub start_time: Option<u64>,
     pub app_name: String,
     pub service_short_name: String,
 }
@@ -78,8 +80,11 @@ pub fn query_single_file(dos_file_path: &str) -> Result<Vec<RmLockHit>> {
 
         let mut hits = Vec::with_capacity(count as usize);
         for item in infos.iter().take(count as usize) {
+            let st = ((item.Process.ProcessStartTime.dwHighDateTime as u64) << 32)
+                | (item.Process.ProcessStartTime.dwLowDateTime as u64);
             hits.push(RmLockHit {
                 pid: item.Process.dwProcessId,
+                start_time: (st != 0).then_some(st),
                 app_name: from_wide_null_terminated(&item.strAppName),
                 service_short_name: from_wide_null_terminated(&item.strServiceShortName),
             });

@@ -166,32 +166,24 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 );
                 return Ok(ExitCode::from(2));
             }
-            let report = unlock_target(
-                &target,
-                &UnlockOptions {
-                    close_windows,
-                    close_handles,
-                    ack_handle_risk,
-                    terminate_processes: kill,
-                    allow_volume_kill: force_volume_kill,
-                    delete_after_unlock: delete,
-                    delete_on_reboot,
-                    filter_pids: pids,
-                },
-            )?;
+            let opts = UnlockOptions {
+                close_windows,
+                close_handles,
+                ack_handle_risk,
+                terminate_processes: kill,
+                allow_volume_kill: force_volume_kill,
+                delete_after_unlock: delete,
+                delete_on_reboot,
+                filter_pids: pids,
+                confirmed_locks: None,
+            };
+            let report = unlock_target(&target, &opts)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print_unlock_report(&report);
             }
-            if report.remaining_lock_count == 0
-                || report.deleted_immediately
-                || report.scheduled_delete_on_reboot
-            {
-                Ok(ExitCode::SUCCESS)
-            } else {
-                Ok(ExitCode::from(3))
-            }
+            Ok(unlock_exit_code(&opts, &report))
         }
 
         Commands::Drives { all, json } => {
@@ -230,11 +222,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             } else {
                 print_eject_report(&report);
             }
-            if report.ejected || (report.dry_run && report.remaining_locks.is_empty()) {
-                Ok(ExitCode::SUCCESS)
-            } else {
-                Ok(ExitCode::from(4))
-            }
+            Ok(eject_exit_code(&report))
         }
 
         Commands::Status { json } => {
@@ -313,9 +301,15 @@ fn print_unlock_report(r: &UnlockReport) {
     );
     if let Some(path) = &r.deletion_target {
         println!("Delete path     : {path}");
+        if r.deleted_was_link {
+            println!("Delete kind     : link only (target untouched)");
+        }
     }
     println!("Deleted now     : {}", r.deleted_immediately);
     println!("Delete on reboot: {}", r.scheduled_delete_on_reboot);
+    if r.scan_incomplete {
+        println!("Scan status     : INCOMPLETE (NT handle scan failed)");
+    }
 
     if !r.actions.is_empty() {
         println!("\nActions:");
@@ -401,13 +395,44 @@ fn print_drives(drives: &[VolumeInfo], show_all: bool) {
     }
 }
 
+fn unlock_exit_code(opts: &UnlockOptions, report: &UnlockReport) -> ExitCode {
+    let goal_met = match (opts.delete_after_unlock, opts.delete_on_reboot) {
+        (true, true) => report.deleted_immediately || report.scheduled_delete_on_reboot,
+        (true, false) => report.deleted_immediately,
+        (false, true) => report.scheduled_delete_on_reboot,
+        (false, false) => !report.scan_incomplete && report.remaining_lock_count == 0,
+    };
+    if goal_met {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    }
+}
+
+fn eject_exit_code(report: &EjectReport) -> ExitCode {
+    if report.scan_incomplete {
+        return ExitCode::from(4);
+    }
+    if report.ejected || (report.dry_run && report.remaining_locks.is_empty()) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(4)
+    }
+}
+
 fn print_eject_report(r: &EjectReport) {
     println!("Drive    : {} [{:?}]", r.drive, r.drive_kind);
-    println!(
-        "Result   : {} (dry_run={})",
-        if r.ejected { "EJECTED" } else { "NOT EJECTED" },
-        r.dry_run
-    );
+    if r.affected_volumes.len() > 1 {
+        println!("Affected : {}", r.affected_volumes.join(", "));
+    }
+    let result_label = if r.ejected {
+        "EJECTED"
+    } else if r.scan_incomplete {
+        "UNCERTAIN (SCAN FAILED)"
+    } else {
+        "NOT EJECTED"
+    };
+    println!("Result   : {result_label} (dry_run={})", r.dry_run);
     println!("Message  : {}", r.message);
 
     if let Some(vt) = &r.veto_type {
@@ -426,5 +451,131 @@ fn print_eject_report(r: &EjectReport) {
                 lock.pid, lock.process_name, lock.locked_path
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unlatch_core::model::DriveKind;
+
+    fn sample_unlock_report(remaining: usize, deleted: bool, reboot: bool) -> UnlockReport {
+        UnlockReport {
+            target: r"C:\Temp\demo.txt".into(),
+            deletion_target: Some(r"C:\Temp\demo.txt".into()),
+            deleted_was_link: false,
+            initial_lock_count: 1,
+            remaining_lock_count: remaining,
+            actions: Vec::new(),
+            deleted_immediately: deleted,
+            scheduled_delete_on_reboot: reboot,
+            scan_incomplete: false,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn sample_eject_report(ejected: bool, dry_run: bool, scan_incomplete: bool) -> EjectReport {
+        EjectReport {
+            drive: "E:".into(),
+            affected_volumes: vec!["E:".into()],
+            drive_kind: DriveKind::UsbRemovable,
+            initial_locks: Vec::new(),
+            unlock_actions: Vec::new(),
+            dry_run,
+            ejected,
+            scan_incomplete,
+            remaining_locks: Vec::new(),
+            veto_type: None,
+            veto_name: None,
+            message: String::new(),
+        }
+    }
+
+    #[test]
+    fn unlock_delete_requires_deleted_immediately_even_with_zero_locks() {
+        let opts = UnlockOptions {
+            delete_after_unlock: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            unlock_exit_code(&opts, &sample_unlock_report(0, false, false)),
+            ExitCode::from(3)
+        );
+        assert_eq!(
+            unlock_exit_code(&opts, &sample_unlock_report(0, true, false)),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn unlock_delete_on_reboot_requires_scheduled_even_with_zero_locks() {
+        let opts = UnlockOptions {
+            delete_on_reboot: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            unlock_exit_code(&opts, &sample_unlock_report(0, false, false)),
+            ExitCode::from(3)
+        );
+        assert_eq!(
+            unlock_exit_code(&opts, &sample_unlock_report(1, false, true)),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn unlock_both_delete_flags_succeeds_if_either_succeeded() {
+        let opts = UnlockOptions {
+            delete_after_unlock: true,
+            delete_on_reboot: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            unlock_exit_code(&opts, &sample_unlock_report(0, false, false)),
+            ExitCode::from(3)
+        );
+        assert_eq!(
+            unlock_exit_code(&opts, &sample_unlock_report(0, true, false)),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            unlock_exit_code(&opts, &sample_unlock_report(1, false, true)),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn unlock_without_delete_flags_checks_remaining_locks() {
+        let opts = UnlockOptions {
+            close_windows: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            unlock_exit_code(&opts, &sample_unlock_report(0, false, false)),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            unlock_exit_code(&opts, &sample_unlock_report(1, false, false)),
+            ExitCode::from(3)
+        );
+        let mut incomplete = sample_unlock_report(0, false, false);
+        incomplete.scan_incomplete = true;
+        assert_eq!(unlock_exit_code(&opts, &incomplete), ExitCode::from(3));
+    }
+
+    #[test]
+    fn eject_incomplete_scan_returns_nonzero_even_on_dry_run_with_empty_locks() {
+        assert_eq!(
+            eject_exit_code(&sample_eject_report(false, true, true)),
+            ExitCode::from(4)
+        );
+        assert_eq!(
+            eject_exit_code(&sample_eject_report(false, true, false)),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            eject_exit_code(&sample_eject_report(true, false, false)),
+            ExitCode::SUCCESS
+        );
     }
 }

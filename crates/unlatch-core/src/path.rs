@@ -111,6 +111,9 @@ impl DosDeviceMap {
 #[derive(Debug, Clone)]
 pub struct ResolvedTarget {
     pub raw_input: String,
+    /// Verbatim `\\?\...` Win32 path used for all OS metadata/file operations so special names
+    /// (trailing dots/spaces, long paths) never alias sibling files.
+    pub native_path: PathBuf,
     pub dos_path: String,
     pub nt_path: Option<String>,
     pub kind: TargetKind,
@@ -118,47 +121,77 @@ pub struct ResolvedTarget {
 
 impl ResolvedTarget {
     pub fn resolve(input: &str, dos_map: &DosDeviceMap) -> Result<Self> {
-        let trimmed = input.trim().trim_matches('"');
-        if trimmed.is_empty() {
+        let unquoted = input.trim_matches(['"', '\r', '\n']);
+        if unquoted.trim().is_empty() {
             return Err(UnlatchError::InvalidPath("path is empty".into()));
         }
 
-        // Normalize bare drive letters like "E" or "E:" to "E:\"
-        let candidate = normalize_drive_shorthand(trimmed);
+        // Preserve already-verbatim `\\?\...` inputs untouched so Win32 never strips trailing
+        // dots or spaces; only normalize drive shorthands for ordinary inputs.
+        let candidate = if unquoted.starts_with(r"\\?\") {
+            unquoted.to_string()
+        } else {
+            normalize_drive_shorthand(unquoted)
+        };
         let path = Path::new(&candidate);
 
-        let is_volume = is_drive_root(&candidate);
-        let canonical_str = if is_volume {
-            if !path.exists() {
-                return Err(UnlatchError::NotFound(candidate));
+        let (native_path, dos_norm, is_dir) = match std::fs::canonicalize(path) {
+            Ok(canon) => {
+                let meta = std::fs::metadata(&canon)?;
+                let dos = normalize_dos_path(&canon.to_string_lossy());
+                (canon, dos, meta.is_dir())
             }
-            candidate.to_ascii_uppercase()
-        } else {
-            if !path.exists() {
-                return Err(UnlatchError::NotFound(candidate));
+            Err(err) => {
+                // Allow scanning/deleting a dangling symlink or junction without falling back
+                // for ordinary missing paths or uncanonicalizable volume aliases.
+                let link_meta = std::fs::symlink_metadata(path).ok();
+                if let Some(meta) = link_meta
+                    && meta.file_type().is_symlink()
+                {
+                    let abs = if candidate.starts_with(r"\\?\") {
+                        PathBuf::from(&candidate)
+                    } else {
+                        std::path::absolute(path)?
+                    };
+                    let verbatim = to_verbatim_path(&abs)?;
+                    let dos = normalize_dos_path(&verbatim.to_string_lossy());
+                    use std::os::windows::fs::MetadataExt;
+                    let dir = (meta.file_attributes() & 0x10) != 0;
+                    (verbatim, dos, dir)
+                } else if err.kind() == std::io::ErrorKind::NotFound {
+                    return Err(UnlatchError::NotFound(candidate));
+                } else {
+                    return Err(UnlatchError::Io(err));
+                }
             }
-            let canon = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(&candidate));
-            normalize_dos_path(&canon.to_string_lossy())
         };
 
+        // Classify volume/share roots AFTER canonicalization so aliases such as `D:\.`,
+        // `D:\foo\..`, and junctions pointing at `D:\` are all caught as TargetKind::Volume.
+        let is_volume = is_volume_or_share_root(&dos_norm);
         let kind = if is_volume {
             TargetKind::Volume
-        } else if Path::new(&canonical_str).is_dir() {
+        } else if is_dir {
             TargetKind::Directory
         } else {
             TargetKind::File
         };
 
         let dos_path = if kind == TargetKind::Volume {
-            canonical_str
+            if is_drive_root(&dos_norm) {
+                dos_norm.to_ascii_uppercase()
+            } else {
+                dos_norm
+            }
         } else {
-            canonical_str.trim_end_matches('\\').to_string()
+            dos_norm.trim_end_matches('\\').to_string()
         };
 
         let nt_path = dos_map.dos_to_nt_path(&dos_path);
 
         Ok(Self {
             raw_input: input.to_string(),
+            native_path,
             dos_path,
             nt_path,
             kind,
@@ -267,12 +300,58 @@ pub fn normalize_drive_shorthand(input: &str) -> String {
     {
         return format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
     }
-    s.replace('/', "\\")
+    input.replace('/', "\\")
 }
 
 pub fn is_drive_root(path: &str) -> bool {
     let b = path.as_bytes();
     b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+}
+
+/// True for any local drive root (`D:\`, `D:`) or UNC share root (`\\server\share`,
+/// `\\server\share\`), or any path with no parent component.
+pub fn is_volume_or_share_root(path: &str) -> bool {
+    let norm = normalize_dos_path(path);
+    let trimmed = norm.trim_end_matches('\\');
+    let b = trimmed.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return true;
+    }
+    if is_unc_path(&norm) {
+        let parts: Vec<&str> = trimmed
+            .trim_start_matches('\\')
+            .split('\\')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() <= 2 {
+            return true;
+        }
+    }
+    Path::new(&norm).parent().is_none()
+}
+
+/// Converts an absolute DOS or UNC path into a verbatim `\\?\` path without modifying trailing
+/// dots, trailing spaces, or reserved component names.
+pub fn to_verbatim_path(path: &Path) -> Result<PathBuf> {
+    let s = path.to_string_lossy();
+    if s.starts_with(r"\\?\") {
+        return Ok(path.to_path_buf());
+    }
+    if let Some(rest) = s.strip_prefix(r"\\") {
+        if rest.is_empty() || rest.starts_with('.') {
+            return Err(UnlatchError::InvalidPath(format!(
+                "unsupported device path: {s}"
+            )));
+        }
+        return Ok(PathBuf::from(format!(r"\\?\UNC\{rest}")));
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return Ok(PathBuf::from(format!(r"\\?\{s}")));
+    }
+    Err(UnlatchError::InvalidPath(format!(
+        "cannot form verbatim path from '{s}'"
+    )))
 }
 
 /// Case-insensitive ordinal comparison of UTF-16 code units, the way NTFS compares names:
@@ -454,6 +533,7 @@ mod tests {
 
         let target = ResolvedTarget {
             raw_input: String::new(),
+            native_path: PathBuf::from(r"\\?\UNC\server\share\dir"),
             dos_path: r"\\server\share\dir".into(),
             nt_path: map.dos_to_nt_path(r"\\server\share\dir"),
             kind: TargetKind::Directory,
@@ -469,6 +549,7 @@ mod tests {
     fn matches_streams_and_unicode_case() {
         let file = ResolvedTarget {
             raw_input: String::new(),
+            native_path: PathBuf::from(r"\\?\C:\Данные\Ωmega.txt"),
             dos_path: r"C:\Данные\Ωmega.txt".into(),
             nt_path: Some(r"\Device\HarddiskVolume1\Данные\Ωmega.txt".into()),
             kind: TargetKind::File,
@@ -483,6 +564,7 @@ mod tests {
 
         let dir = ResolvedTarget {
             raw_input: String::new(),
+            native_path: PathBuf::from(r"\\?\C:\Ｗork"),
             dos_path: r"C:\Ｗork".into(),
             nt_path: Some(r"\Device\HarddiskVolume1\Ｗork".into()),
             kind: TargetKind::Directory,
@@ -499,5 +581,24 @@ mod tests {
         assert_eq!(normalize_drive_shorthand("e:/"), r"E:\");
         assert!(is_drive_root(r"E:\"));
         assert!(!is_drive_root(r"E:\work"));
+    }
+
+    #[test]
+    fn volume_root_aliases_classify_as_volume() {
+        let map = DosDeviceMap::snapshot();
+        for alias in [r"C:\", r"C:\.", r"C:\Windows\..", r"\\?\C:\"] {
+            let resolved = ResolvedTarget::resolve(alias, &map)
+                .unwrap_or_else(|e| panic!("failed to resolve {alias}: {e}"));
+            assert_eq!(
+                resolved.kind,
+                TargetKind::Volume,
+                "{alias} must classify as TargetKind::Volume, got {:?}",
+                resolved.kind
+            );
+        }
+        assert!(is_volume_or_share_root(r"\\?\C:\"));
+        assert!(is_volume_or_share_root(r"\\server\share"));
+        assert!(is_volume_or_share_root(r"\\server\share\"));
+        assert!(!is_volume_or_share_root(r"\\server\share\sub"));
     }
 }

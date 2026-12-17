@@ -73,6 +73,66 @@ pub struct LockEntry {
     pub note: Option<String>,
 }
 
+/// Concrete lock identity confirmed by the user before a destructive Tier 1/2/3 action runs.
+/// When supplied to `UnlockOptions::confirmed_locks`, rescans can only narrow this set; newly
+/// appearing processes or unrelated handles in the same process are never touched.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ConfirmedLock {
+    pub pid: u32,
+    pub process_start_time: Option<u64>,
+    pub handle_value: Option<usize>,
+    pub kernel_object: Option<u64>,
+    pub object_type_index: Option<u16>,
+    pub locked_path: String,
+}
+
+impl ConfirmedLock {
+    pub fn of(lock: &LockEntry) -> Self {
+        Self {
+            pid: lock.pid,
+            process_start_time: lock.process_start_time,
+            handle_value: lock.handle_value,
+            kernel_object: lock.kernel_object,
+            object_type_index: lock.object_type_index,
+            locked_path: lock.locked_path.clone(),
+        }
+    }
+
+    /// True if `lock` refers to the exact same process instance, handle identity, and path.
+    pub fn matches_lock(&self, lock: &LockEntry) -> bool {
+        if self.pid != lock.pid {
+            return false;
+        }
+        // Process start times must both be known and equal so a recycled PID never matches.
+        match (self.process_start_time, lock.process_start_time) {
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+        if self.handle_value != lock.handle_value {
+            return false;
+        }
+        if self.object_type_index != lock.object_type_index {
+            return false;
+        }
+        if self.kernel_object != lock.kernel_object {
+            return false;
+        }
+        crate::path::eq_path_ci(&self.locked_path, &lock.locked_path)
+    }
+
+    /// True if `lock` belongs to the exact same confirmed process instance (for process-level
+    /// actions such as Close Window or Kill Process).
+    pub fn matches_process(&self, lock: &LockEntry) -> bool {
+        if self.pid != lock.pid {
+            return false;
+        }
+        match (self.process_start_time, lock.process_start_time) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanDiagnostics {
     pub is_elevated: bool,
@@ -84,6 +144,10 @@ pub struct ScanDiagnostics {
     /// Protected (PP/PPL) and credential-isolation processes deliberately not inspected.
     #[serde(default)]
     pub processes_skipped_sensitive: usize,
+    /// Populated when the NT handle table scan failed, so callers can distinguish an uncertain
+    /// scan failure from "zero locks found".
+    #[serde(default)]
+    pub nt_scan_error: Option<String>,
     pub elapsed_ms: u128,
     pub warnings: Vec<String>,
 }
@@ -124,11 +188,17 @@ pub struct UnlockReport {
     /// Exact path a delete request removed or would remove (the link itself for links).
     #[serde(default)]
     pub deletion_target: Option<String>,
+    /// True when the deleted object was a symlink or junction (target left untouched).
+    #[serde(default)]
+    pub deleted_was_link: bool,
     pub initial_lock_count: usize,
     pub remaining_lock_count: usize,
     pub actions: Vec<UnlockActionOutcome>,
     pub deleted_immediately: bool,
     pub scheduled_delete_on_reboot: bool,
+    /// True when NT handle scanning failed during unlock or pre-delete verification.
+    #[serde(default)]
+    pub scan_incomplete: bool,
     pub warnings: Vec<String>,
 }
 
@@ -192,6 +262,9 @@ pub struct EjectReport {
     pub remaining_locks: Vec<LockEntry>,
     pub ejected: bool,
     pub dry_run: bool,
+    /// True when lock scanning failed on one or more affected volumes, making readiness uncertain.
+    #[serde(default)]
+    pub scan_incomplete: bool,
     pub veto_type: Option<String>,
     pub veto_name: Option<String>,
     pub message: String,

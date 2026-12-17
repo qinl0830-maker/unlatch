@@ -45,7 +45,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 
 use unlatch_core::eject::{EjectOptions, safe_eject_volume};
-use unlatch_core::model::{LockKind, UnlockTier};
+use unlatch_core::model::{ConfirmedLock, LockEntry, LockKind, UnlockTier};
 use unlatch_core::privilege::to_wide_null;
 use unlatch_core::safety::{DeletionPlan, plan_deletion};
 use unlatch_core::scanner::{ScanOptions, scan_target};
@@ -826,7 +826,9 @@ fn handle_ui_action(hwnd: HWND, ctx: &mut WindowContext, action: UiAction) {
         }
         UiAction::Tier1CloseWindows => {
             if let Some(target) = ctx.state.target_path.clone() {
-                let Some(filter_pids) = selected_pids_or_warn(hwnd, &ctx.state) else {
+                let Some((_entries, confirmed, _single)) =
+                    confirmed_action_locks_or_warn(hwnd, &ctx.state)
+                else {
                     return;
                 };
                 spawn_unlock(
@@ -835,7 +837,7 @@ fn handle_ui_action(hwnd: HWND, ctx: &mut WindowContext, action: UiAction) {
                     target,
                     UnlockOptions {
                         close_windows: true,
-                        filter_pids,
+                        confirmed_locks: Some(confirmed),
                         ..Default::default()
                     },
                     "Tier 1: sending WM_CLOSE to locking windows...",
@@ -844,15 +846,35 @@ fn handle_ui_action(hwnd: HWND, ctx: &mut WindowContext, action: UiAction) {
         }
         UiAction::Tier2CloseHandles => {
             if let Some(target) = ctx.state.target_path.clone() {
-                let ok = confirm_warning(
-                    hwnd,
-                    "Confirm Individual Handle Release",
-                    "Closing a file handle inside another live process can destabilize or crash that application, and cannot unload loaded DLLs or protected system processes.\n\nSave unsaved work in the target app first. Proceed with releasing file handles?",
-                );
-                if ok {
-                    let Some(filter_pids) = selected_pids_or_warn(hwnd, &ctx.state) else {
-                        return;
-                    };
+                let Some((entries, _confirmed, _single)) =
+                    confirmed_action_locks_or_warn(hwnd, &ctx.state)
+                else {
+                    return;
+                };
+                let closable: Vec<&LockEntry> = entries
+                    .iter()
+                    .filter(|l| l.lock_kind == LockKind::FileHandle && l.can_attempt_handle_close)
+                    .collect();
+                if closable.is_empty() {
+                    let hidden_object = !ctx.state.runtime.is_elevated
+                        && entries.iter().any(|l| {
+                            l.lock_kind == LockKind::FileHandle && l.kernel_object.is_none()
+                        });
+                    if hidden_object {
+                        prompt_elevate_for_hidden_handles(hwnd, ctx);
+                    } else {
+                        show_info(
+                            hwnd,
+                            "Cannot Release Handles",
+                            "None of the selected lock(s) can be released by handle closure (for example, loaded DLLs, kernel locks, or elevated/protected processes).\n\nTry '1. Close Window', '3. Kill Process', click 'Elevate (Admin)', or use '4. Reboot Delete'.",
+                        );
+                    }
+                    return;
+                }
+                let summary = handle_confirmation_text(&closable);
+                if confirm_warning(hwnd, "Confirm Individual Handle Release", &summary) {
+                    let confirmed: Vec<ConfirmedLock> =
+                        closable.iter().map(|l| ConfirmedLock::of(l)).collect();
                     spawn_unlock(
                         hwnd,
                         &mut ctx.state,
@@ -860,7 +882,7 @@ fn handle_ui_action(hwnd: HWND, ctx: &mut WindowContext, action: UiAction) {
                         UnlockOptions {
                             close_handles: true,
                             ack_handle_risk: true,
-                            filter_pids,
+                            confirmed_locks: Some(confirmed),
                             ..Default::default()
                         },
                         "Tier 2: releasing remote file handles...",
@@ -870,10 +892,12 @@ fn handle_ui_action(hwnd: HWND, ctx: &mut WindowContext, action: UiAction) {
         }
         UiAction::Tier3KillProcess => {
             if let Some(target) = ctx.state.target_path.clone() {
-                let Some(filter_pids) = selected_pids_or_warn(hwnd, &ctx.state) else {
+                let Some((entries, confirmed, is_single)) =
+                    confirmed_action_locks_or_warn(hwnd, &ctx.state)
+                else {
                     return;
                 };
-                if filter_pids.is_empty() && ctx.state.target_is_volume() {
+                if !is_single && ctx.state.target_is_volume() {
                     show_error(
                         hwnd,
                         "Select a Process First",
@@ -881,7 +905,7 @@ fn handle_ui_action(hwnd: HWND, ctx: &mut WindowContext, action: UiAction) {
                     );
                     return;
                 }
-                let summary = kill_confirmation_text(&ctx.state, &filter_pids);
+                let summary = kill_confirmation_text(&entries);
                 if confirm_warning(hwnd, "Confirm Process Termination", &summary) {
                     spawn_unlock(
                         hwnd,
@@ -889,7 +913,7 @@ fn handle_ui_action(hwnd: HWND, ctx: &mut WindowContext, action: UiAction) {
                         target,
                         UnlockOptions {
                             terminate_processes: true,
-                            filter_pids,
+                            confirmed_locks: Some(confirmed),
                             ..Default::default()
                         },
                         "Tier 3: terminating locking process(es)...",
@@ -906,12 +930,12 @@ fn handle_ui_action(hwnd: HWND, ctx: &mut WindowContext, action: UiAction) {
                         return;
                     }
                 };
-                let locks = ctx
+                let locks: Vec<LockEntry> = ctx
                     .state
                     .scan_report
                     .as_ref()
-                    .map(|r| r.locks.as_slice())
-                    .unwrap_or(&[]);
+                    .map(|r| r.locks.clone())
+                    .unwrap_or_default();
 
                 if locks.is_empty() {
                     let msg = deletion_confirmation_text(&plan, false);
@@ -930,33 +954,49 @@ fn handle_ui_action(hwnd: HWND, ctx: &mut WindowContext, action: UiAction) {
                     return;
                 }
 
-                let closable: Vec<&unlatch_core::model::LockEntry> = locks
+                let closable: Vec<&LockEntry> = locks
                     .iter()
                     .filter(|l| l.lock_kind == LockKind::FileHandle && l.can_attempt_handle_close)
                     .collect();
                 let non_closable_count = locks.len() - closable.len();
 
                 if closable.is_empty() {
-                    show_info(
-                        hwnd,
-                        "Cannot Unlock Handles Automatically",
-                        "Current lock(s) are held by a loaded DLL, the Windows kernel, or an elevated/protected process and cannot be cleared by closing file handles.\n\nTry '1. Close Window', '3. Kill Process', click 'Elevate (Admin)', or use '4. Reboot Delete'.",
-                    );
+                    let hidden_object = !ctx.state.runtime.is_elevated
+                        && locks.iter().any(|l| {
+                            l.lock_kind == LockKind::FileHandle && l.kernel_object.is_none()
+                        });
+                    if hidden_object {
+                        prompt_elevate_for_hidden_handles(hwnd, ctx);
+                    } else {
+                        show_info(
+                            hwnd,
+                            "Cannot Unlock Handles Automatically",
+                            "Current lock(s) are held by a loaded DLL, the Windows kernel, or an elevated/protected process and cannot be cleared by closing file handles.\n\nTry '1. Close Window', '3. Kill Process', click 'Elevate (Admin)', or use '4. Reboot Delete'.",
+                        );
+                    }
                     return;
                 }
 
-                let mut seen_pids = std::collections::HashSet::new();
-                let mut proc_names = Vec::new();
-                for l in &closable {
-                    if seen_pids.insert(l.pid) {
-                        proc_names.push(format!("{} (PID {})", l.process_name, l.pid));
-                    }
+                let handle_lines: Vec<String> = closable
+                    .iter()
+                    .take(8)
+                    .map(|l| {
+                        let h = l
+                            .handle_value
+                            .map(|v| format!("0x{v:x}"))
+                            .unwrap_or_else(|| "-".into());
+                        format!("  • {} (PID {}) handle {h}", l.process_name, l.pid)
+                    })
+                    .collect();
+                let mut handle_list = handle_lines.join("\n");
+                if closable.len() > 8 {
+                    handle_list.push_str(&format!("\n  … and {} more", closable.len() - 8));
                 }
                 let mut msg = format!(
-                    "{}\n\nThis target currently has {} lock(s).\nunlatch will first release open file handle(s) in: {}\n\nNote: releasing handles without killing an app can destabilize or crash it, and unlatch will NOT kill any process automatically.",
+                    "{}\n\nThis target currently has {} lock(s).\nunlatch will release only these confirmed file handle(s):\n{}\n\nNote: releasing handles without killing an app can destabilize or crash it, and unlatch will NOT kill any process automatically.",
                     deletion_confirmation_text(&plan, false),
                     locks.len(),
-                    proc_names.join(", ")
+                    handle_list
                 );
                 if non_closable_count > 0 {
                     msg.push_str(&format!(
@@ -965,6 +1005,8 @@ fn handle_ui_action(hwnd: HWND, ctx: &mut WindowContext, action: UiAction) {
                 }
 
                 if confirm_warning(hwnd, "Confirm Unlock & Delete", &msg) {
+                    let confirmed: Vec<ConfirmedLock> =
+                        closable.iter().map(|l| ConfirmedLock::of(l)).collect();
                     spawn_unlock(
                         hwnd,
                         &mut ctx.state,
@@ -973,6 +1015,7 @@ fn handle_ui_action(hwnd: HWND, ctx: &mut WindowContext, action: UiAction) {
                             close_handles: true,
                             ack_handle_risk: true,
                             delete_after_unlock: true,
+                            confirmed_locks: Some(confirmed),
                             ..Default::default()
                         },
                         "Releasing handles and deleting target...",
@@ -1031,15 +1074,35 @@ fn handle_ui_action(hwnd: HWND, ctx: &mut WindowContext, action: UiAction) {
     }
 }
 
-/// PIDs to limit an action to (empty = all locks). `None` after telling the user that the
-/// lock they selected is gone, so the action never falls through to another process.
-fn selected_pids_or_warn(hwnd: HWND, state: &AppState) -> Option<Vec<u32>> {
-    match state.selected_pids() {
-        Ok(pids) => Some(pids),
+/// Exact locks to act on (`(entries, confirmed_identities, is_single_selection)`).
+/// Returns `None` after warning the user whenever a previously selected lock disappeared,
+/// so an action can never silently fall through to another handle or process.
+fn confirmed_action_locks_or_warn(
+    hwnd: HWND,
+    state: &AppState,
+) -> Option<(Vec<LockEntry>, Vec<ConfirmedLock>, bool)> {
+    match state.confirmed_action_locks() {
+        Ok(res) => Some(res),
         Err(msg) => {
             show_error(hwnd, "Selection Changed", &msg);
             None
         }
+    }
+}
+
+/// Offers to relaunch elevated when handles cannot be closed because Windows hid their kernel
+/// object addresses from a standard-user token.
+fn prompt_elevate_for_hidden_handles(hwnd: HWND, ctx: &mut WindowContext) {
+    let ok = confirm_warning(
+        hwnd,
+        "Administrator Required for Safe Handle Release",
+        "Windows hides kernel handle object addresses from standard-user apps, so unlatch refuses to close handles without verifying their exact kernel identity.\n\nClick Yes to relaunch unlatch as Administrator on this target, or click No and use '1. Close Window' / '3. Kill Process'.",
+    );
+    if ok
+        && exit_allowed(hwnd, &ctx.state.busy_label)
+        && relaunch_elevated(hwnd, ctx.state.target_path.as_deref())
+    {
+        request_exit(hwnd, &mut ctx.state);
     }
 }
 
@@ -1048,25 +1111,44 @@ fn handle_worker_event(hwnd: HWND, state: &mut AppState, blocking: bool, event: 
     state.end_job(blocking);
 
     match event {
-        WorkerEvent::Scan(Ok(report)) => {
-            state.status_is_error = false;
-            state.status_line = format!(
-                "Scanned {} in {} ms: {} lock(s) found.",
-                report.normalized_dos_path,
-                report.diagnostics.elapsed_ms,
-                report.locks.len()
-            );
+        WorkerEvent::Scan {
+            result: Ok(report),
+            preserve_status,
+        } => {
+            if !preserve_status {
+                if let Some(nt_err) = &report.diagnostics.nt_scan_error {
+                    state.status_is_error = true;
+                    state.status_line = format!(
+                        "Incomplete scan of {} ({} lock(s) visible): {nt_err}",
+                        report.normalized_dos_path,
+                        report.locks.len()
+                    );
+                } else {
+                    state.status_is_error = false;
+                    state.status_line = format!(
+                        "Scanned {} in {} ms: {} lock(s) found.",
+                        report.normalized_dos_path,
+                        report.diagnostics.elapsed_ms,
+                        report.locks.len()
+                    );
+                }
+            }
             state.scroll_locks = 0;
-            // Keeps the selection only if that exact lock (same process instance, handle and
-            // path) is still present; a row index could now point at another process.
+            // Keeps the selection only if that exact lock (same process instance, handle,
+            // kernel object, and path) is still present; never silently widens to all locks.
             state.set_scan_report(report);
         }
-        WorkerEvent::Scan(Err(err)) => {
+        WorkerEvent::Scan {
+            result: Err(err),
+            preserve_status,
+        } => {
             if err.starts_with("target not found:") {
                 state.clear_target();
-                state.status_is_error = false;
-                state.status_line = format!("Target no longer exists: {err}");
-            } else {
+                if !preserve_status {
+                    state.status_is_error = false;
+                    state.status_line = format!("Target no longer exists: {err}");
+                }
+            } else if !preserve_status {
                 state.status_is_error = true;
                 state.status_line = format!("Scan failed: {err}");
             }
@@ -1085,25 +1167,37 @@ fn handle_worker_event(hwnd: HWND, state: &mut AppState, blocking: bool, event: 
             if let Some(w) = report.warnings.iter().find(|w| {
                 w.starts_with("Skipped immediate deletion")
                     || w.starts_with("Immediate deletion failed")
+                    || w.starts_with("Confirmed lock(s) are no longer present")
             }) {
                 state.status_is_error = true;
                 state.status_line.push_str(&format!(" {w}"));
             }
-            if let Some(refused) = report
-                .actions
-                .iter()
-                .find(|a| a.tier == UnlockTier::TerminateProcess && !a.succeeded)
-            {
+            if let Some(refused) = report.actions.iter().find(|a| {
+                matches!(
+                    a.tier,
+                    UnlockTier::TerminateProcess | UnlockTier::CloseHandles
+                ) && !a.succeeded
+            }) {
                 state.status_is_error = true;
                 state.status_line.push_str(&format!(" {}", refused.detail));
             }
             if report.deleted_immediately {
-                let deleted_path = report.target.clone();
+                let deleted_path = report
+                    .deletion_target
+                    .as_deref()
+                    .unwrap_or(&report.target)
+                    .to_string();
+                let was_link = report.deleted_was_link;
                 state.clear_target();
                 state.status_is_error = false;
-                state.status_line = format!("Deleted: {deleted_path}");
+                state.status_line = if was_link {
+                    format!("Removed link only (real target untouched): {deleted_path}")
+                } else {
+                    format!("Deleted: {deleted_path}")
+                };
             } else if let Some(target) = state.target_path.clone() {
-                spawn_scan(hwnd, state, target);
+                let preserve = state.status_is_error || !report.warnings.is_empty();
+                spawn_scan_with_status(hwnd, state, target, preserve);
             }
         }
         WorkerEvent::Unlock(Err(err)) => {
@@ -1138,16 +1232,38 @@ fn handle_worker_event(hwnd: HWND, state: &mut AppState, blocking: bool, event: 
             Ok(rep) => {
                 state.status_is_error = true;
                 let blocking = rep.remaining_locks.len();
-                state.status_line = format!(
-                    "{} could not be ejected ({} blocking lock(s)): {}",
-                    rep.drive, blocking, rep.message
-                );
-                // Jump straight to Files & Locks view on that drive so the user sees who is blocking it!
+                let blocking_drives = collect_blocking_drives(&rep.remaining_locks);
+                let drives_note = if blocking_drives.len() > 1 {
+                    format!(" across {}", blocking_drives.join(", "))
+                } else if let Some(only) = blocking_drives.first()
+                    && !only.eq_ignore_ascii_case(&rep.drive)
+                {
+                    format!(" on {only}")
+                } else {
+                    String::new()
+                };
+                state.status_line = if rep.scan_incomplete {
+                    format!(
+                        "{} eject aborted (incomplete scan): {}",
+                        rep.drive, rep.message
+                    )
+                } else {
+                    format!(
+                        "{} could not be ejected ({} blocking lock(s){drives_note}): {}",
+                        rep.drive, blocking, rep.message
+                    )
+                };
+                // Jump to the actual blocking volume (may be a sibling partition or slot).
                 show_and_focus(hwnd);
                 state.tab = ActiveTab::Locks;
-                let root = format!("{}\\", drive.trim_end_matches('\\'));
+                let inspect_drive = blocking_drives
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| drive.trim_end_matches('\\').to_string());
+                let root = format!("{inspect_drive}\\");
                 state.target_path = Some(root.clone());
-                spawn_scan(hwnd, state, root);
+                state.clear_selection();
+                spawn_scan_with_status(hwnd, state, root, true);
             }
             Err(err) => {
                 state.status_is_error = true;
@@ -1158,6 +1274,20 @@ fn handle_worker_event(hwnd: HWND, state: &mut AppState, blocking: bool, event: 
             }
         },
     }
+}
+
+fn collect_blocking_drives(locks: &[LockEntry]) -> Vec<String> {
+    let mut drives = Vec::new();
+    for lock in locks {
+        let bytes = lock.locked_path.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let d = format!("{}:", (bytes[0] as char).to_ascii_uppercase());
+            if !drives.contains(&d) {
+                drives.push(d);
+            }
+        }
+    }
+    drives
 }
 
 /// Every worker thread started by the GUI, so exit can wait for them instead of tearing the
@@ -1258,18 +1388,29 @@ fn join_workers() {
 }
 
 fn spawn_scan(hwnd: HWND, state: &mut AppState, target: String) {
+    spawn_scan_with_status(hwnd, state, target, false);
+}
+
+fn spawn_scan_with_status(hwnd: HWND, state: &mut AppState, target: String, preserve_status: bool) {
+    let saved_status = preserve_status.then(|| (state.status_line.clone(), state.status_is_error));
     state.begin_job(format!("Scanning {target}..."));
+    if let Some((line, is_err)) = saved_status {
+        state.status_line = line;
+        state.status_is_error = is_err;
+    }
     spawn_worker(
         hwnd,
         state,
         true,
         false,
-        move || {
-            WorkerEvent::Scan(
-                scan_target(&target, ScanOptions::default()).map_err(|e| e.to_string()),
-            )
+        move || WorkerEvent::Scan {
+            result: scan_target(&target, ScanOptions::default()).map_err(|e| e.to_string()),
+            preserve_status,
         },
-        |msg| WorkerEvent::Scan(Err(msg)),
+        move |msg| WorkerEvent::Scan {
+            result: Err(msg),
+            preserve_status,
+        },
     );
 }
 
@@ -1331,25 +1472,48 @@ fn spawn_eject(hwnd: HWND, state: &mut AppState, drive: String, from_tray: bool)
     );
 }
 
+/// Lists every handle that will be released, so the user confirms exact handle scope.
+fn handle_confirmation_text(closable: &[&LockEntry]) -> String {
+    const MAX_LINES: usize = 12;
+    let lines: Vec<String> = closable
+        .iter()
+        .take(MAX_LINES)
+        .map(|lock| {
+            let h = lock
+                .handle_value
+                .map(|v| format!("0x{v:x}"))
+                .unwrap_or_else(|| "-".into());
+            format!(
+                "  • {} (PID {}) · handle {h} · {}",
+                lock.process_name, lock.pid, lock.locked_path
+            )
+        })
+        .collect();
+    let total = closable.len();
+    let mut body = lines.join("\n");
+    if total > MAX_LINES {
+        body.push_str(&format!("\n  … and {} more", total - MAX_LINES));
+    }
+    format!(
+        "Release {total} confirmed file handle(s)?\n\n{body}\n\nClosing a file handle inside a live process can destabilize or crash that application. Only these exact handles will be touched. Save unsaved work first. Proceed?"
+    )
+}
+
 /// Lists every process that would be terminated, so the user confirms names, not just PIDs.
-fn kill_confirmation_text(state: &AppState, filter_pids: &[u32]) -> String {
+fn kill_confirmation_text(entries: &[LockEntry]) -> String {
     const MAX_LINES: usize = 12;
     let mut seen = std::collections::HashSet::new();
     let mut lines = Vec::new();
-    if let Some(rep) = &state.scan_report {
-        for lock in &rep.locks {
-            if (!filter_pids.is_empty() && !filter_pids.contains(&lock.pid))
-                || !seen.insert(lock.pid)
-            {
-                continue;
-            }
-            lines.push(format!(
-                "  • {} (PID {})  {}",
-                lock.process_name,
-                lock.pid,
-                lock.exe_path.as_deref().unwrap_or("")
-            ));
+    for lock in entries {
+        if !seen.insert(lock.pid) {
+            continue;
         }
+        lines.push(format!(
+            "  • {} (PID {})  {}",
+            lock.process_name,
+            lock.pid,
+            lock.exe_path.as_deref().unwrap_or("")
+        ));
     }
     let total = lines.len();
     let mut body = lines
@@ -1360,12 +1524,8 @@ fn kill_confirmation_text(state: &AppState, filter_pids: &[u32]) -> String {
     if total > MAX_LINES {
         body.push_str(&format!("\n  … and {} more", total - MAX_LINES));
     }
-    if total == 0 {
-        body = format!("  PID(s) {filter_pids:?}");
-    }
     format!(
-        "Terminate {} process(es)?\n\n{body}\n\nAny unsaved data in them will be lost. Critical Windows processes are always skipped.",
-        total.max(filter_pids.len())
+        "Terminate {total} process(es)?\n\n{body}\n\nAny unsaved data in them will be lost. Critical Windows processes are always skipped."
     )
 }
 

@@ -127,8 +127,15 @@ pub fn inspect_volume(drive_colon: &str, dos_map: &DosDeviceMap) -> Option<Volum
         drive_kind,
         DriveKind::UsbRemovable | DriveKind::UsbFixed | DriveKind::VirtualDisk
     );
+    let removable_node = if matches!(drive_kind, DriveKind::UsbRemovable | DriveKind::UsbFixed) {
+        physical_drive_number
+            .and_then(find_disk_devinst)
+            .map(find_removable_ancestor)
+    } else {
+        None
+    };
     let eject_block_reason = if ejectable_kind {
-        system_disk_reason(&drive, physical_drive_number)
+        system_disk_reason(&drive, physical_drive_number, removable_node)
     } else {
         None
     };
@@ -220,18 +227,53 @@ fn page_file_drives() -> HashSet<String> {
     drives
 }
 
-/// `Some(reason)` when `drive`, or any volume on the same physical disk, holds Windows or a
-/// page file. Ejecting such a disk (Windows To Go, native VHDX boot) crashes the system.
-fn system_disk_reason(drive: &str, disk_number: Option<u32>) -> Option<String> {
-    for (critical, role) in system_critical_drives() {
+/// `Some(reason)` when `drive`, any volume on the same physical disk, or any sibling slot behind
+/// the same removable PnP device node holds Windows or an active page file.
+fn system_disk_reason(
+    drive: &str,
+    disk_number: Option<u32>,
+    removable_node: Option<u32>,
+) -> Option<String> {
+    let critical_entries: Vec<(String, &'static str, Option<u32>, Option<u32>)> =
+        system_critical_drives()
+            .into_iter()
+            .map(|(crit, role)| {
+                let crit_disk = query_storage_device_number(&crit);
+                let crit_node = removable_node.and_then(|_| {
+                    crit_disk
+                        .and_then(find_disk_devinst)
+                        .map(find_removable_ancestor)
+                });
+                (crit, role, crit_disk, crit_node)
+            })
+            .collect();
+    check_system_disk_protection(drive, disk_number, removable_node, &critical_entries)
+}
+
+/// Pure helper checking whether `drive` is directly critical, shares a physical disk with a
+/// critical volume, or shares a removable PnP device node (e.g. multi-slot card reader) with one.
+pub(crate) fn check_system_disk_protection(
+    drive: &str,
+    disk_number: Option<u32>,
+    removable_node: Option<u32>,
+    critical_entries: &[(String, &'static str, Option<u32>, Option<u32>)],
+) -> Option<String> {
+    for (critical, role, crit_disk, crit_node) in critical_entries {
         if critical.eq_ignore_ascii_case(drive) {
             return Some(format!("{drive} holds {role}."));
         }
-        if let (Some(ours), Some(theirs)) = (disk_number, query_storage_device_number(&critical))
+        if let (Some(ours), Some(theirs)) = (disk_number, *crit_disk)
             && ours == theirs
         {
             return Some(format!(
                 "{drive} is on the same physical disk as {critical}, which holds {role}."
+            ));
+        }
+        if let (Some(our_node), Some(their_node)) = (removable_node, *crit_node)
+            && our_node == their_node
+        {
+            return Some(format!(
+                "{drive} shares a removable device with {critical}, which holds {role}."
             ));
         }
     }
@@ -899,8 +941,31 @@ mod tests {
             .first()
             .expect("the Windows directory must be found")
             .clone();
-        let reason =
-            system_disk_reason(&windows_drive, query_storage_device_number(&windows_drive));
+        let reason = system_disk_reason(
+            &windows_drive,
+            query_storage_device_number(&windows_drive),
+            removable_node_for_drive(&windows_drive),
+        );
         assert!(reason.is_some(), "{windows_drive} must be refused");
+    }
+
+    #[test]
+    fn multi_slot_card_reader_sharing_removable_node_blocks_all_slots() {
+        let critical = vec![(
+            "F:".to_string(),
+            "active Windows page file",
+            Some(2u32),
+            Some(0x1234u32),
+        )];
+        // E: is on a different physical disk (disk 1), yet shares removable PnP node 0x1234
+        // with F: (disk 2), which holds a page file.
+        let reason = check_system_disk_protection("E:", Some(1), Some(0x1234), &critical);
+        assert!(
+            reason.is_some(),
+            "sibling slot sharing a removable PnP node with a critical volume must be blocked"
+        );
+        // Unrelated removable device node 0x9999 on disk 3 is unaffected.
+        let ok = check_system_disk_protection("G:", Some(3), Some(0x9999), &critical);
+        assert!(ok.is_none());
     }
 }
