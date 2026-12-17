@@ -1,0 +1,16 @@
+[package]
+name = "unlatch-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fast Windows CLI for inspecting file, folder, USB, and VHDX locks, unlocking safely, and checking real USB speeds."
+
+[[bin]]
+name = "unlatch"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+unlatch-core = { path = "../unlatch-core" }

@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  windows-build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run unit and integration tests
+        run: cargo test --workspace
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Print binary sizes
+        shell: pwsh
+        run: |
+          foreach ($name in @('unlatch.exe','unlatch-gui.exe')) {
+            $exe = Get-Item "target/release/$name"
+            $kb = [math]::Round($exe.Length / 1KB, 1)
+            $mb = [math]::Round($exe.Length / 1MB, 3)
+            Write-Host "$name size: $($exe.Length) bytes ($kb KB / $mb MB)"
+          }

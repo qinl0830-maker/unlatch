@@ -1,0 +1,13 @@
+[package]
+name = "unlatch-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core Windows lock-scanning, progressive unlocking, USB speed inspection, and safe-eject engine for unlatch."
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
